@@ -1,0 +1,213 @@
+"""Pipecat function tools for delegating work without interrupting chat."""
+
+from __future__ import annotations
+
+import inspect
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    LLMContextFrame,
+    LLMRunFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
+)
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.llm_service import FunctionCallParams
+
+from .job_manager import BackgroundJob, BackgroundJobManager
+
+
+def build_async_tools_schema(include_vision: bool = False) -> ToolsSchema:
+    """Describe background-job tools and, optionally, on-demand vision."""
+    functions = [
+        FunctionSchema(
+            name="delegate_background_task",
+            description="Start a slow research or agent task in the background; keep chatting.",
+            properties={
+                "query": {"type": "string", "description": "The request to delegate."},
+                "kind": {
+                    "type": "string",
+                    "description": "Kind of work, such as research or agent.",
+                    "default": "research",
+                },
+            },
+            required=["query"],
+        ),
+        FunctionSchema(
+            name="check_background_jobs",
+            description="Check the status of delegated background tasks.",
+            properties={},
+            required=[],
+        ),
+        FunctionSchema(
+            name="cancel_background_job",
+            description="Cancel an active background task by job ID.",
+            properties={
+                "job_id": {"type": "string", "description": "The background job ID."}
+            },
+            required=["job_id"],
+        ),
+    ]
+    if include_vision:
+        functions.append(
+            FunctionSchema(
+                name="describe_camera_view",
+                description="Capture one camera frame and describe it for this question.",
+                properties={
+                    "question": {
+                        "type": "string",
+                        "description": "What to look for or explain in the camera view.",
+                    }
+                },
+                required=["question"],
+            )
+        )
+    return ToolsSchema(standard_tools=functions)
+
+
+async def _result(params: FunctionCallParams, value: dict[str, Any]) -> None:
+    await params.result_callback(value)
+
+
+def register_async_tools(
+    llm: Any,
+    job_manager: BackgroundJobManager,
+    *,
+    vision_handler: Callable[[str], Awaitable[str]] | None = None,
+) -> None:
+    """Register tools whose work survives user barge-in."""
+
+    async def delegate(params: FunctionCallParams) -> None:
+        raw_query = params.arguments.get("query")
+        query = raw_query.strip() if isinstance(raw_query, str) else ""
+        kind = str(params.arguments.get("kind", "research") or "research")
+        if not query:
+            await _result(params, {"status": "error", "error": "query is required"})
+            return
+        job = job_manager.submit(query, kind)
+        await _result(
+            params,
+            {
+                "status": "started",
+                "job_id": job.job_id,
+                "message": "Started in the background; keep chatting normally.",
+            },
+        )
+
+    async def check(params: FunctionCallParams) -> None:
+        jobs = job_manager.list_jobs()
+        await _result(
+            params,
+            {
+                "status": "ok",
+                "jobs": [
+                    {
+                        "job_id": job.job_id,
+                        "status": job.status,
+                        "query": job.query,
+                        "result_summary": job.result_summary,
+                        "error": job.error,
+                    }
+                    for job in jobs
+                ],
+            },
+        )
+
+    async def cancel(params: FunctionCallParams) -> None:
+        job_id = str(params.arguments.get("job_id", ""))
+        cancelled = job_manager.cancel(job_id)
+        await _result(
+            params,
+            {"status": "cancelled" if cancelled else "not_found", "job_id": job_id},
+        )
+
+    registrations = [
+        ("delegate_background_task", delegate),
+        ("check_background_jobs", check),
+        ("cancel_background_job", cancel),
+    ]
+    if vision_handler is not None:
+
+        async def vision(params: FunctionCallParams) -> None:
+            raw_question = params.arguments.get("question")
+            question = raw_question.strip() if isinstance(raw_question, str) else ""
+            if not question:
+                await _result(params, {"status": "error", "error": "question is required"})
+                return
+            try:
+                description = await vision_handler(question)
+                await _result(params, {"status": "ok", "description": description})
+            except Exception:
+                await _result(params, {"status": "error", "error": "Vision request failed."})
+
+        registrations.append(("describe_camera_view", vision))
+
+    for name, handler in registrations:
+        llm.register_function(name, handler, cancel_on_interruption=False)
+
+
+class NaturalPauseResultInjector(FrameProcessor):
+    """Deliver finished background results only during a natural pause."""
+
+    def __init__(
+        self,
+        job_manager: BackgroundJobManager,
+        context: LLMContext | None = None,
+        callback: Callable[[list[BackgroundJob]], Awaitable[None] | None] | None = None,
+        *,
+        on_results: Callable[[list[BackgroundJob]], Awaitable[None] | None] | None = None,
+        result_callback: Callable[[list[BackgroundJob]], Awaitable[None] | None] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.job_manager = job_manager
+        self.context = context
+        self.callback = callback or on_results or result_callback
+        self.user_speaking = False
+        self.bot_speaking = False
+
+    async def process_frame(self, frame: Any, direction: FrameDirection) -> None:
+        """Update speaking state and trigger delivery at a true pause."""
+        if isinstance(frame, UserStartedSpeakingFrame):
+            self.user_speaking = True
+        elif isinstance(frame, UserStoppedSpeakingFrame):
+            self.user_speaking = False
+        elif isinstance(frame, BotStartedSpeakingFrame):
+            self.bot_speaking = True
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self.bot_speaking = False
+
+        if isinstance(frame, LLMContextFrame):
+            self.context = frame.context
+        await super().process_frame(frame, direction)
+        if isinstance(frame, (BotStoppedSpeakingFrame, UserStoppedSpeakingFrame)):
+            if not self.user_speaking and not self.bot_speaking:
+                await self._inject_ready_results()
+
+    async def _inject_ready_results(self) -> None:
+        if self.user_speaking or self.bot_speaking:
+            return
+        ready = self.job_manager.pop_ready_results()
+        if not ready:
+            return
+        if self.context is not None:
+            lines = ["Background task update(s):"]
+            for job in ready:
+                if job.status == "completed":
+                    detail = job.result_summary or "Completed."
+                else:
+                    detail = job.error or f"Status: {job.status}."
+                lines.append(f"{job.job_id} ({job.status}): {detail}")
+            self.context.add_message({"role": "system", "content": "\n".join(lines)})
+        if self.callback is not None:
+            result = self.callback(ready)
+            if inspect.isawaitable(result):
+                await result
+        else:
+            await self.push_frame(LLMRunFrame())
