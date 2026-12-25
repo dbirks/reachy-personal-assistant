@@ -23,6 +23,7 @@ __all__ = [
     "STTConfig",
     "TTSConfig",
     "LLMConfig",
+    "ToolsConfig",
     "TurnConfig",
     "RobotConfig",
     "DebugConfig",
@@ -86,13 +87,27 @@ class LLMConfig(_BaseConfig):
     """Large-language-model backend settings."""
 
     provider: Literal["mock", "openai"] = "mock"
-    model: str = "mistral-5-nano-95b-a7b"
+    #: Zero-reasoning default: fast voice chat must not burn tokens thinking.
+    model: str = "qwen4-35b-a3b"
     base_url: str | None = None
     api_key_env: str = "OPENAI_API_KEY"
     temperature: float = 0.7
-    reasoning_effort: str | None = "low"
-    enable_thinking: bool | None = None
+    reasoning_effort: str | None = "none"
+    enable_thinking: bool | None = False
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
+
+
+class ToolsConfig(_BaseConfig):
+    """Background tool-calling LLM settings (non-blocking tool loop)."""
+
+    enabled: bool = False
+    backend_provider: Literal["mock", "openai"] = "openai"
+    backend_model: str = "mistral-5-nano-95b-a7b"
+    backend_base_url: str | None = None
+    backend_api_key_env: str = "OPENAI_API_KEY"
+    backend_reasoning_effort: str = "medium"
+    enable_web_search: bool = True
+    timeout_s: float = 45.0
 
 
 class TurnConfig(_BaseConfig):
@@ -102,7 +117,8 @@ class TurnConfig(_BaseConfig):
     vad_stop_secs: float = 0.2
     vad_start_secs: float = 0.2
     vad_confidence: float = 0.7
-    vad_min_volume: float = 0.6
+    #: Low floor so speech at desk distance still passes; quiet squeaks blocked.
+    vad_min_volume: float = 0.25
     euphon_variant: str = "int8"
     euphon_eot_min_silence_ms: int | None = None
     euphon_eot_threshold: float | None = None
@@ -143,6 +159,7 @@ class BotConfig(_BaseConfig):
     turn: TurnConfig = Field(default_factory=TurnConfig)
     robot: RobotConfig = Field(default_factory=RobotConfig)
     debug: DebugConfig = Field(default_factory=DebugConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
 
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -165,6 +182,8 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
         for section in (cfg.stt, cfg.tts, cfg.llm):
             if section.base_url is None:
                 section.base_url = base_url
+        if cfg.tools.backend_base_url is None:
+            cfg.tools.backend_base_url = base_url
 
     if (v := _env_value(environ, "BOT_STT_PROVIDER")) is not None:
         cfg.stt.provider = v  # type: ignore[assignment]
@@ -182,8 +201,28 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
         cfg.llm.model = v
     if (v := _env_value(environ, "BOT_LLM_REASONING_EFFORT")) is not None:
         cfg.llm.reasoning_effort = v
+    if (v := _env_value(environ, "BOT_BACKEND_LLM_MODEL")) is not None:
+        cfg.tools.backend_model = v
+    if (v := _env_value(environ, "BOT_BACKEND_REASONING_EFFORT")) is not None:
+        cfg.tools.backend_reasoning_effort = v
+    if (v := _env_value(environ, "BOT_TOOLS_ENABLED")) is not None:
+        lowered = v.lower()
+        if lowered in _TRUTHY:
+            cfg.tools.enabled = True
+        elif lowered in _FALSY:
+            cfg.tools.enabled = False
+        else:
+            raise ValueError(
+                f"BOT_TOOLS_ENABLED must be a boolean-like value, got {v!r}"
+            )
     if (v := _env_value(environ, "BOT_TURN_DETECTOR")) is not None:
         cfg.turn.detector = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "BOT_VAD_MIN_VOLUME")) is not None:
+        cfg.turn.vad_min_volume = float(v)
+    if (v := _env_value(environ, "BOT_VAD_CONFIDENCE")) is not None:
+        cfg.turn.vad_confidence = float(v)
+    if (v := _env_value(environ, "BOT_VAD_START_SECS")) is not None:
+        cfg.turn.vad_start_secs = float(v)
     if (v := _env_value(environ, "BOT_TRANSPORT")) is not None:
         cfg.transport = v  # type: ignore[assignment]
 

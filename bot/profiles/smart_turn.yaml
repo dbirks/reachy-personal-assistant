@@ -14,14 +14,26 @@ tts:
   sample_rate: 24000
 llm:
   provider: openai
-  model: mistral-5-nano-95b-a7b
+  model: qwen4-35b-a3b
   base_url: null
-  reasoning_effort: low
+  reasoning_effort: none
+  enable_thinking: false
 turn:
   detector: smart_turn
+  vad_confidence: 0.7
+  vad_start_secs: 0.2
+  vad_stop_secs: 0.25
+  vad_min_volume: 0.25
 robot:
   mode: mock
   audio_mode: browser
   media_backend: no_media
 debug:
   enable_whisker: false
+tools:
+  enabled: true
+  backend_provider: openai
+  backend_model: mistral-5-nano-95b-a7b
+  backend_base_url: null
+  backend_reasoning_effort: medium
+  enable_web_search: true

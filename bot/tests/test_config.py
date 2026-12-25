@@ -50,6 +50,8 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(loaded.turn.detector, "silero")
         self.assertEqual(loaded.robot.mode, "mock")
         self.assertEqual(loaded.transport, "webrtc")
+        self.assertFalse(loaded.tools.enabled)
+        self.assertEqual(loaded.tools.backend_provider, "mock")
 
     def test_bot_profile_env_selects_profile(self):
         loaded = cfg.load_config(environ={"BOT_PROFILE": "euphon"})
@@ -78,9 +80,20 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(lf.tts.provider, "openai_http")
         self.assertEqual(lf.tts.voice, "Harper")
         self.assertEqual(lf.llm.provider, "openai")
-        self.assertEqual(lf.llm.model, "mistral-5-nano-95b-a7b")
-        self.assertEqual(lf.llm.reasoning_effort, "low")
+        self.assertEqual(lf.llm.model, "qwen4-35b-a3b")
+        self.assertEqual(lf.llm.reasoning_effort, "none")
+        self.assertFalse(lf.llm.enable_thinking)
         self.assertEqual(lf.turn.detector, "euphon")
+        self.assertEqual(lf.turn.vad_confidence, 0.7)
+        self.assertEqual(lf.turn.vad_start_secs, 0.2)
+        self.assertEqual(lf.turn.vad_stop_secs, 0.25)
+        self.assertEqual(lf.turn.vad_min_volume, 0.25)
+        self.assertTrue(lf.tools.enabled)
+        self.assertEqual(lf.tools.backend_provider, "openai")
+        self.assertEqual(lf.tools.backend_model, "mistral-5-nano-95b-a7b")
+        self.assertIsNone(lf.tools.backend_base_url)
+        self.assertEqual(lf.tools.backend_reasoning_effort, "medium")
+        self.assertTrue(lf.tools.enable_web_search)
 
         st = cfg.load_config(profile="smart_turn", environ={})
         self.assertEqual(st.turn.detector, "smart_turn")
@@ -102,6 +115,7 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(rb.robot.media_backend, "local")
         self.assertEqual(rb.transport, "reachy_local")
         self.assertEqual(rb.turn.detector, "euphon")
+        self.assertTrue(rb.tools.enabled)
 
     def test_no_profile_hardcodes_base_url(self):
         for name in ALL_PROFILE_NAMES:
@@ -118,6 +132,7 @@ class TestEnvOverrides(unittest.TestCase):
         self.assertEqual(loaded.stt.base_url, "http://localhost:9999/v1")
         self.assertEqual(loaded.tts.base_url, "http://localhost:9999/v1")
         self.assertEqual(loaded.llm.base_url, "http://localhost:9999/v1")
+        self.assertEqual(loaded.tools.backend_base_url, "http://localhost:9999/v1")
 
     def test_openai_base_url_does_not_override_explicit(self):
         import tempfile
@@ -125,11 +140,21 @@ class TestEnvOverrides(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "explicit.yaml"
             path.write_text(
-                yaml.safe_dump({"stt": {"base_url": "http://explicit.example/v1"}})
+                yaml.safe_dump(
+                    {
+                        "stt": {"base_url": "http://explicit.example/v1"},
+                        "tools": {
+                            "backend_base_url": "http://tools-explicit.example/v1"
+                        },
+                    }
+                )
             )
             env = {"OPENAI_BASE_URL": "http://env.example/v1"}
             loaded = cfg.load_config(config_path=path, environ=env)
             self.assertEqual(loaded.stt.base_url, "http://explicit.example/v1")
+            self.assertEqual(
+                loaded.tools.backend_base_url, "http://tools-explicit.example/v1"
+            )
 
     def test_provider_model_voice_overrides(self):
         env = {
@@ -207,6 +232,56 @@ class TestEnvOverrides(unittest.TestCase):
         self.assertEqual(loaded.robot.port, 8000)
         self.assertIsNone(loaded.stt.base_url)
 
+    def test_tools_and_vad_env_overrides(self):
+        env = {
+            "BOT_TOOLS_ENABLED": "true",
+            "BOT_BACKEND_LLM_MODEL": "backend-model-x",
+            "BOT_BACKEND_REASONING_EFFORT": "high",
+            "BOT_VAD_MIN_VOLUME": "0.4",
+            "BOT_VAD_CONFIDENCE": "0.85",
+            "BOT_VAD_START_SECS": "0.35",
+        }
+        loaded = cfg.load_config(profile="mock", environ=env)
+        self.assertTrue(loaded.tools.enabled)
+        self.assertEqual(loaded.tools.backend_model, "backend-model-x")
+        self.assertEqual(loaded.tools.backend_reasoning_effort, "high")
+        self.assertEqual(loaded.turn.vad_min_volume, 0.4)
+        self.assertEqual(loaded.turn.vad_confidence, 0.85)
+        self.assertEqual(loaded.turn.vad_start_secs, 0.35)
+
+    def test_bot_tools_enabled_false_and_invalid(self):
+        loaded = cfg.load_config(
+            profile="local_fast", environ={"BOT_TOOLS_ENABLED": "off"}
+        )
+        self.assertFalse(loaded.tools.enabled)
+        with self.assertRaises(ValueError):
+            cfg.load_config(
+                profile="mock", environ={"BOT_TOOLS_ENABLED": "maybe"}
+            )
+
+
+class TestNewDefaults(unittest.TestCase):
+    def test_llm_defaults_zero_reasoning(self):
+        defaults = cfg.LLMConfig()
+        self.assertEqual(defaults.model, "qwen4-35b-a3b")
+        self.assertEqual(defaults.reasoning_effort, "none")
+        self.assertFalse(defaults.enable_thinking)
+
+    def test_turn_defaults_vad_min_volume(self):
+        self.assertEqual(cfg.TurnConfig().vad_min_volume, 0.25)
+
+    def test_tools_defaults(self):
+        tools = cfg.ToolsConfig()
+        self.assertFalse(tools.enabled)
+        self.assertEqual(tools.backend_provider, "openai")
+        self.assertEqual(tools.backend_model, "mistral-5-nano-95b-a7b")
+        self.assertIsNone(tools.backend_base_url)
+        self.assertEqual(tools.backend_api_key_env, "OPENAI_API_KEY")
+        self.assertEqual(tools.backend_reasoning_effort, "medium")
+        self.assertTrue(tools.enable_web_search)
+        self.assertEqual(tools.timeout_s, 45.0)
+        self.assertEqual(cfg.BotConfig().tools, tools)
+
 
 class TestResolveApiKey(unittest.TestCase):
     def test_primary_key_wins(self):
@@ -270,6 +345,10 @@ class TestValidationErrors(unittest.TestCase):
         with self.assertRaises(ValidationError):
             cfg.LLMConfig(provider="anthropic")  # type: ignore[call-arg]
 
+    def test_invalid_tools_backend_provider_raises(self):
+        with self.assertRaises(ValidationError):
+            cfg.ToolsConfig(backend_provider="anthropic")  # type: ignore[call-arg]
+
     def test_invalid_turn_detector_raises(self):
         with self.assertRaises(ValidationError):
             cfg.TurnConfig(detector="magic")  # type: ignore[call-arg]
@@ -323,6 +402,10 @@ class TestProfileHygiene(unittest.TestCase):
                     data.get(section, {}).get("base_url"),
                     f"{path.name}: {section}.base_url must be null",
                 )
+            self.assertIsNone(
+                data.get("tools", {}).get("backend_base_url"),
+                f"{path.name}: tools.backend_base_url must be null",
+            )
 
     def test_config_module_has_no_private_defaults(self):
         source = (Path(cfg.__file__)).read_text(encoding="utf-8")
