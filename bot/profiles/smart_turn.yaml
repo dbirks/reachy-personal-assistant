@@ -20,10 +20,10 @@ llm:
   enable_thinking: false
 turn:
   detector: smart_turn
-  vad_confidence: 0.7
-  vad_start_secs: 0.2
+  vad_confidence: 0.65
+  vad_start_secs: 0.18
   vad_stop_secs: 0.25
-  vad_min_volume: 0.25
+  vad_min_volume: 0.0
 robot:
   mode: mock
   audio_mode: browser

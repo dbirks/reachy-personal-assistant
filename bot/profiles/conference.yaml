@@ -1,0 +1,49 @@
+# Conference-room profile: same fast speech stack as local_fast/robot,
+# plus RNNoise input filtering and attention gating for noisy rooms.
+# Endpoints and keys come from env vars (OPENAI_BASE_URL / OPENAI_API_KEY).
+profile: conference
+transport: reachy_local
+stt:
+  provider: openai_http
+  model: nemotron-3-5-asr-0-6b
+  base_url: null
+  sample_rate: 16000
+tts:
+  provider: openai_http
+  model: phonon-31m
+  voice: Harper
+  base_url: null
+  sample_rate: 24000
+llm:
+  provider: openai
+  model: qwen4-35b-a3b
+  base_url: null
+  reasoning_effort: none
+  enable_thinking: false
+turn:
+  detector: euphon
+  euphon_variant: int8
+  euphon_reaction_rate: low
+  vad_confidence: 0.65
+  vad_start_secs: 0.18
+  vad_stop_secs: 0.25
+  vad_min_volume: 0.0
+audio_filter:
+  provider: rnnoise
+attention:
+  mode: conference
+  engagement_window_secs: 20.0
+  use_daemon_gaze: true
+robot:
+  mode: robot
+  audio_mode: reachy
+  media_backend: local
+debug:
+  enable_whisker: false
+tools:
+  enabled: true
+  backend_provider: openai
+  backend_model: mistral-5-nano-95b-a7b
+  backend_base_url: null
+  backend_reasoning_effort: medium
+  enable_web_search: true

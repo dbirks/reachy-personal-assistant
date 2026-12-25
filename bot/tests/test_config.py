@@ -21,11 +21,12 @@ ALL_PROFILE_NAMES = [
     "smart_turn",
     "duplexturn",
     "robot",
+    "conference",
 ]
 
 
 class TestListProfiles(unittest.TestCase):
-    def test_list_profiles_finds_all_six(self):
+    def test_list_profiles_finds_all_seven(self):
         names = cfg.list_profiles()
         self.assertEqual(sorted(names), sorted(ALL_PROFILE_NAMES))
 
@@ -48,6 +49,8 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(loaded.tts.provider, "mock")
         self.assertEqual(loaded.llm.provider, "mock")
         self.assertEqual(loaded.turn.detector, "silero")
+        self.assertEqual(loaded.attention.mode, "open")
+        self.assertEqual(loaded.audio_filter.provider, "none")
         self.assertEqual(loaded.robot.mode, "mock")
         self.assertEqual(loaded.transport, "webrtc")
         self.assertFalse(loaded.tools.enabled)
@@ -84,10 +87,10 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(lf.llm.reasoning_effort, "none")
         self.assertFalse(lf.llm.enable_thinking)
         self.assertEqual(lf.turn.detector, "euphon")
-        self.assertEqual(lf.turn.vad_confidence, 0.7)
-        self.assertEqual(lf.turn.vad_start_secs, 0.2)
+        self.assertEqual(lf.turn.vad_confidence, 0.65)
+        self.assertEqual(lf.turn.vad_start_secs, 0.18)
         self.assertEqual(lf.turn.vad_stop_secs, 0.25)
-        self.assertEqual(lf.turn.vad_min_volume, 0.25)
+        self.assertEqual(lf.turn.vad_min_volume, 0.0)
         self.assertTrue(lf.tools.enabled)
         self.assertEqual(lf.tools.backend_provider, "openai")
         self.assertEqual(lf.tools.backend_model, "mistral-5-nano-95b-a7b")
@@ -116,6 +119,27 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(rb.transport, "reachy_local")
         self.assertEqual(rb.turn.detector, "euphon")
         self.assertTrue(rb.tools.enabled)
+
+        cf = cfg.load_config(profile="conference", environ={})
+        # Same fast speech stack as local_fast / robot.
+        self.assertEqual(cf.stt, lf.stt)
+        self.assertEqual(cf.tts, lf.tts)
+        self.assertEqual(cf.llm, lf.llm)
+        self.assertEqual(cf.turn.detector, "euphon")
+        self.assertEqual(cf.turn.vad_min_volume, 0.0)
+        self.assertEqual(cf.turn.vad_confidence, 0.65)
+        self.assertEqual(cf.turn.vad_start_secs, 0.18)
+        self.assertTrue(cf.tools.enabled)
+        self.assertEqual(cf.tools.backend_model, "mistral-5-nano-95b-a7b")
+        # Conference extras: RNNoise filtering + attention gating + real robot.
+        self.assertEqual(cf.audio_filter.provider, "rnnoise")
+        self.assertEqual(cf.attention.mode, "conference")
+        self.assertEqual(cf.attention.engagement_window_secs, 20.0)
+        self.assertTrue(cf.attention.use_daemon_gaze)
+        self.assertEqual(cf.robot.mode, "robot")
+        self.assertEqual(cf.robot.audio_mode, "reachy")
+        self.assertEqual(cf.robot.media_backend, "local")
+        self.assertEqual(cf.transport, "reachy_local")
 
     def test_no_profile_hardcodes_base_url(self):
         for name in ALL_PROFILE_NAMES:
@@ -249,6 +273,42 @@ class TestEnvOverrides(unittest.TestCase):
         self.assertEqual(loaded.turn.vad_confidence, 0.85)
         self.assertEqual(loaded.turn.vad_start_secs, 0.35)
 
+    def test_attention_and_audio_filter_env_overrides(self):
+        env = {
+            "BOT_ATTENTION_MODE": "wake_only",
+            "BOT_AUDIO_FILTER": "rnnoise",
+            "BOT_ENGAGEMENT_WINDOW_SECS": "12.5",
+        }
+        loaded = cfg.load_config(profile="mock", environ=env)
+        self.assertEqual(loaded.attention.mode, "wake_only")
+        self.assertEqual(loaded.audio_filter.provider, "rnnoise")
+        self.assertEqual(loaded.attention.engagement_window_secs, 12.5)
+
+    def test_attention_and_audio_filter_overrides_win_over_profile(self):
+        loaded = cfg.load_config(
+            profile="conference",
+            environ={
+                "BOT_ATTENTION_MODE": "open",
+                "BOT_AUDIO_FILTER": "none",
+            },
+        )
+        self.assertEqual(loaded.attention.mode, "open")
+        self.assertEqual(loaded.audio_filter.provider, "none")
+
+    def test_invalid_attention_and_filter_env_overrides_raise(self):
+        with self.assertRaises(ValidationError):
+            cfg.load_config(
+                profile="mock", environ={"BOT_ATTENTION_MODE": "telepathy"}
+            )
+        with self.assertRaises(ValidationError):
+            cfg.load_config(
+                profile="mock", environ={"BOT_AUDIO_FILTER": "democratis"}
+            )
+        with self.assertRaises(ValueError):
+            cfg.load_config(
+                profile="mock", environ={"BOT_ENGAGEMENT_WINDOW_SECS": "soon"}
+            )
+
     def test_bot_tools_enabled_false_and_invalid(self):
         loaded = cfg.load_config(
             profile="local_fast", environ={"BOT_TOOLS_ENABLED": "off"}
@@ -267,8 +327,28 @@ class TestNewDefaults(unittest.TestCase):
         self.assertEqual(defaults.reasoning_effort, "none")
         self.assertFalse(defaults.enable_thinking)
 
-    def test_turn_defaults_vad_min_volume(self):
-        self.assertEqual(cfg.TurnConfig().vad_min_volume, 0.25)
+    def test_turn_defaults_match_live_euphon_calibration(self):
+        turn = cfg.TurnConfig()
+        self.assertEqual(turn.vad_min_volume, 0.0)
+        self.assertEqual(turn.vad_confidence, 0.65)
+        self.assertEqual(turn.vad_start_secs, 0.18)
+        self.assertEqual(turn.vad_stop_secs, 0.25)
+
+    def test_attention_defaults(self):
+        attention = cfg.AttentionConfig()
+        self.assertEqual(attention.mode, "open")
+        self.assertEqual(
+            attention.wake_names,
+            ["reachy", "hey reachy", "riki", "ricky", "richie", "reiki"],
+        )
+        self.assertEqual(attention.engagement_window_secs, 20.0)
+        self.assertTrue(attention.use_daemon_gaze)
+        self.assertEqual(cfg.BotConfig().attention, attention)
+
+    def test_audio_filter_defaults(self):
+        audio_filter = cfg.AudioFilterConfig()
+        self.assertEqual(audio_filter.provider, "none")
+        self.assertEqual(cfg.BotConfig().audio_filter, audio_filter)
 
     def test_tools_defaults(self):
         tools = cfg.ToolsConfig()
@@ -352,6 +432,14 @@ class TestValidationErrors(unittest.TestCase):
     def test_invalid_turn_detector_raises(self):
         with self.assertRaises(ValidationError):
             cfg.TurnConfig(detector="magic")  # type: ignore[call-arg]
+
+    def test_invalid_attention_mode_raises(self):
+        with self.assertRaises(ValidationError):
+            cfg.AttentionConfig(mode="always_on")  # type: ignore[call-arg]
+
+    def test_invalid_audio_filter_provider_raises(self):
+        with self.assertRaises(ValidationError):
+            cfg.AudioFilterConfig(provider="speex")  # type: ignore[call-arg]
 
     def test_invalid_robot_mode_raises(self):
         with self.assertRaises(ValidationError):

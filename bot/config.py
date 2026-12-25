@@ -25,6 +25,8 @@ __all__ = [
     "LLMConfig",
     "ToolsConfig",
     "TurnConfig",
+    "AttentionConfig",
+    "AudioFilterConfig",
     "RobotConfig",
     "DebugConfig",
     "BotConfig",
@@ -114,17 +116,45 @@ class TurnConfig(_BaseConfig):
     """End-of-turn / voice-activity detection settings."""
 
     detector: Literal["silero", "smart_turn", "euphon", "duplexturn_nano"] = "silero"
-    vad_stop_secs: float = 0.2
-    vad_start_secs: float = 0.2
-    vad_confidence: float = 0.7
-    #: Low floor so speech at desk distance still passes; quiet squeaks blocked.
-    vad_min_volume: float = 0.25
+    vad_stop_secs: float = 0.25
+    vad_start_secs: float = 0.18
+    vad_confidence: float = 0.65
+    #: Live Euphon VAD-R calibration: the model runs with no volume gate, so
+    #: quiet speakers are never cut out; background squeaks are suppressed by
+    #: the confidence/start thresholds (and AudioFilterConfig when noisy).
+    vad_min_volume: float = 0.0
     euphon_variant: str = "int8"
     euphon_eot_min_silence_ms: int | None = None
     euphon_eot_threshold: float | None = None
     euphon_reaction_rate: Literal["off", "low", "medium", "high"] = "low"
     duplexturn_threshold: float = 0.35
     duplexturn_model_path: str | None = None
+
+
+class AttentionConfig(_BaseConfig):
+    """Audience gating: who/what the assistant should be paying attention to."""
+
+    mode: Literal["open", "wake_or_gaze", "wake_only", "conference"] = "open"
+    wake_names: list[str] = Field(
+        default_factory=lambda: [
+            "reachy",
+            "hey reachy",
+            "riki",
+            "ricky",
+            "richie",
+            "reiki",
+        ]
+    )
+    #: Seconds a wake word / gaze engagement keeps the assistant listening.
+    engagement_window_secs: float = 20.0
+    #: Use the robot daemon's gaze stream (when available) for engagement.
+    use_daemon_gaze: bool = True
+
+
+class AudioFilterConfig(_BaseConfig):
+    """Optional input-audio filtering before ASR (noisy / conference rooms)."""
+
+    provider: Literal["none", "rnnoise"] = "none"
 
 
 class RobotConfig(_BaseConfig):
@@ -157,6 +187,8 @@ class BotConfig(_BaseConfig):
     tts: TTSConfig = Field(default_factory=TTSConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     turn: TurnConfig = Field(default_factory=TurnConfig)
+    attention: AttentionConfig = Field(default_factory=AttentionConfig)
+    audio_filter: AudioFilterConfig = Field(default_factory=AudioFilterConfig)
     robot: RobotConfig = Field(default_factory=RobotConfig)
     debug: DebugConfig = Field(default_factory=DebugConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
@@ -225,6 +257,12 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
         cfg.turn.vad_start_secs = float(v)
     if (v := _env_value(environ, "BOT_TRANSPORT")) is not None:
         cfg.transport = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "BOT_ATTENTION_MODE")) is not None:
+        cfg.attention.mode = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "BOT_AUDIO_FILTER")) is not None:
+        cfg.audio_filter.provider = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "BOT_ENGAGEMENT_WINDOW_SECS")) is not None:
+        cfg.attention.engagement_window_secs = float(v)
 
     if (v := _env_value(environ, "REACHY_MODE")) is not None:
         cfg.robot.mode = v  # type: ignore[assignment]
