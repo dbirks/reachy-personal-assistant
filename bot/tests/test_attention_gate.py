@@ -1,7 +1,9 @@
 """Tests for wake-name, gaze, and sticky engagement gating."""
 from __future__ import annotations
 
+import math
 import unittest
+from unittest.mock import Mock
 
 from pipecat.frames.frames import (
     InterimTranscriptionFrame,
@@ -11,6 +13,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection
 
 from attention.attention_gate import AttentionGateProcessor, contains_wake_name
+from attention.doa_source import DoAReading, ReachyDoAProvider, StaticDoAProvider
 from attention.gaze_source import (
     GazeReading,
     ReachyDaemonGazeProvider,
@@ -142,6 +145,42 @@ class TestAttentionGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(gate.sent), 1)
         self.assertIsInstance(gate.sent[0][0], InterimTranscriptionFrame)
 
+    async def test_doa_rejects_side_speech_and_confirms_frontal_gaze(self):
+        clock = FakeClock()
+        doa = StaticDoAProvider()
+        doa.set_doa(0.0, True)
+        gate = RecordingGate(
+            mode="wake_or_gaze", doa_provider=doa, clock=clock
+        )
+        await feed(gate, transcript("kids are talking"), clock)
+        self.assertEqual(gate.sent, [])
+        self.assertEqual(gate.get_stats()["doa_rejected_count"], 1)
+
+        gaze = StaticGazeProvider()
+        gaze.set_looking(True)
+        doa.set_doa(math.pi / 2, True)
+        gate = RecordingGate(
+            mode="conference",
+            gaze_provider=gaze,
+            doa_provider=doa,
+            clock=clock,
+        )
+        await feed(gate, transcript("yes"), clock)
+        self.assertEqual(len(gate.sent), 1)
+        self.assertEqual(gate.get_stats()["doa_rejected_count"], 0)
+
+    async def test_doa_does_not_override_wake_or_engagement_window(self):
+        clock = FakeClock()
+        doa = StaticDoAProvider()
+        doa.set_doa(0.0, True)
+        gate = RecordingGate(
+            mode="wake_or_gaze", doa_provider=doa, clock=clock
+        )
+        await feed(gate, transcript("Reachy"), clock)
+        await feed(gate, transcript("background"), clock, advance=1.0)
+        self.assertEqual(len(gate.sent), 2)
+        self.assertEqual(gate.get_stats()["doa_rejected_count"], 0)
+
 
 class TestReachyDaemonGazeProvider(unittest.TestCase):
     def test_parses_face_target_and_throttles_refresh(self):
@@ -185,6 +224,32 @@ class TestReachyDaemonGazeProvider(unittest.TestCase):
         }))
         provider = ReachyDaemonGazeProvider(http_client=client, max_offset=0.7)
         self.assertTrue(provider.current_gaze().looking_at_robot)
+
+
+class TestReachyDoAProvider(unittest.TestCase):
+    def test_frontal_angle_uses_sdk_forward_axis(self):
+        reader = Mock()
+        reader.get_DoA.return_value = (math.pi / 2, True)
+        provider = ReachyDoAProvider(doa_reader=reader, clock=lambda: 123.0)
+        reading = provider.current_doa()
+        self.assertTrue(reading.speech_detected)
+        self.assertTrue(reading.is_frontal)
+        self.assertEqual(reading.timestamp, 123.0)
+
+        reader.get_DoA.return_value = (0.0, True)
+        self.assertFalse(provider.current_doa().is_frontal)
+        reader.get_DoA.return_value = (math.pi / 2, False)
+        self.assertFalse(provider.current_doa().is_frontal)
+
+    def test_callable_reader_and_failure_cleanup(self):
+        provider = ReachyDoAProvider(doa_reader=lambda: (math.pi / 2, True))
+        self.assertTrue(provider.current_doa().is_frontal)
+
+        reader = Mock()
+        reader.get_DoA.side_effect = OSError("USB unavailable")
+        provider = ReachyDoAProvider(doa_reader=reader)
+        self.assertEqual(provider.current_doa(), DoAReading())
+        reader.close.assert_called_once_with()
 
 
 if __name__ == "__main__":

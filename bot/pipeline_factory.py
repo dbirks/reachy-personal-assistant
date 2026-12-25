@@ -58,6 +58,11 @@ register_async_tools = None
 NaturalPauseResultInjector = None
 AttentionGateProcessor = None
 ReachyDaemonGazeProvider = None
+ReachyDoAProvider = None
+SpokenBackchannelProcessor = None
+BackchannelClipBank = None
+DEFAULT_BACKCHANNEL_PHRASES = None
+DEFAULT_THINKING_FILLERS = None
 RNNoiseFilter = None
 
 
@@ -79,6 +84,7 @@ class BuiltPipeline:
     job_manager: Any | None = None
     attention_gate: Any | None = None
     audio_in_filter: Any | None = None
+    spoken_backchannel: Any | None = None
 
 
 def _load(name: str, *module_names: str) -> Any:
@@ -224,6 +230,23 @@ def _make_attention_gate(config: Any) -> Any:
             port=getattr(robot, "port", 8000),
         )
 
+    doa_provider = None
+    if (
+        getattr(attention, "use_doa", False)
+        and getattr(robot, "mode", "mock") == "robot"
+    ):
+        try:
+            provider_cls = _load(
+                "ReachyDoAProvider",
+                "attention.doa_source",
+                "bot.attention.doa_source",
+            )
+            doa_provider = provider_cls()
+        except Exception as exc:
+            logger.warning(
+                f"DoA input unavailable ({type(exc).__name__}); continuing without DoA"
+            )
+
     gate_cls = _load(
         "AttentionGateProcessor",
         "attention.attention_gate",
@@ -232,6 +255,7 @@ def _make_attention_gate(config: Any) -> Any:
     kwargs = {
         "mode": mode,
         "gaze_provider": gaze_provider,
+        "doa_provider": doa_provider,
         "wake_names": getattr(attention, "wake_names", None),
         "engagement_window_secs": getattr(
             attention, "engagement_window_secs", 20.0
@@ -242,6 +266,95 @@ def _make_attention_gate(config: Any) -> Any:
     if kwargs["engagement_window_secs"] is None:
         kwargs["engagement_window_secs"] = 20.0
     return gate_cls(**_supported_kwargs(gate_cls, kwargs))
+
+
+def _make_spoken_backchannel(config: Any) -> Any:
+    """Create the optional cached-audio processor without warming it yet."""
+    turn = getattr(config, "turn", None)
+    enabled = bool(getattr(turn, "spoken_backchannel", False))
+    thinking = bool(getattr(turn, "thinking_filler_enabled", False))
+    if not enabled and not thinking:
+        return None
+    bank_cls = _load(
+        "BackchannelClipBank",
+        "turn.spoken_backchannel",
+        "bot.turn.spoken_backchannel",
+    )
+    processor_cls = _load(
+        "SpokenBackchannelProcessor",
+        "turn.spoken_backchannel",
+        "bot.turn.spoken_backchannel",
+    )
+    kwargs = {
+        "enabled": enabled,
+        "thinking_filler_enabled": thinking,
+        "thinking_delay_ms": getattr(turn, "thinking_delay_ms", 750.0),
+    }
+    return processor_cls(
+        bank_cls(), **_supported_kwargs(processor_cls, kwargs)
+    )
+
+
+async def _warm_spoken_backchannel(built: BuiltPipeline) -> None:
+    """Warm cached clips once, immediately before the pipeline starts."""
+    processor = getattr(built, "spoken_backchannel", None)
+    if processor is None or getattr(built, "_spoken_backchannel_warmed", False):
+        return
+    built._spoken_backchannel_warmed = True
+    bank = getattr(processor, "clip_bank", None)
+    if bank is None:
+        return
+    config = getattr(built, "config", None)
+    turn = getattr(config, "turn", None)
+    tts = getattr(config, "tts", None)
+    try:
+        backchannel_phrases: tuple[str, ...] = ()
+        thinking_phrases: tuple[str, ...] = ()
+        if getattr(turn, "spoken_backchannel", False):
+            backchannel_phrases = tuple(
+                _load(
+                    "DEFAULT_BACKCHANNEL_PHRASES",
+                    "turn.spoken_backchannel",
+                    "bot.turn.spoken_backchannel",
+                )
+            )
+        if getattr(turn, "thinking_filler_enabled", False):
+            thinking_phrases = tuple(
+                _load(
+                    "DEFAULT_THINKING_FILLERS",
+                    "turn.spoken_backchannel",
+                    "bot.turn.spoken_backchannel",
+                )
+            )
+        if getattr(tts, "provider", "mock") == "openai_http":
+            env = getattr(built, "_environ", None)
+            if env is None:
+                env = os.environ
+            resolve_key = _config_resolver("resolve_api_key")
+            resolve_url = _config_resolver("resolve_base_url")
+            await bank.warm_from_http_tts(
+                backchannel_phrases + thinking_phrases,
+                base_url=resolve_url(getattr(tts, "base_url", None), env),
+                api_key=resolve_key(
+                    getattr(tts, "api_key_env", "OPENAI_API_KEY"), env
+                ),
+                model=getattr(tts, "model", "phonon-31m"),
+                voice=getattr(tts, "voice", None) or "default",
+                sample_rate=getattr(tts, "sample_rate", 24000),
+            )
+        else:
+            # Mock and non-HTTP local backends use deterministic offline clips.
+            bank.populate_mock_clips(
+                phrases=backchannel_phrases,
+                thinking=thinking_phrases,
+                sample_rate=getattr(tts, "sample_rate", 24000),
+            )
+    except Exception as exc:
+        # Warm-up is best-effort; never prevent the voice pipeline from starting.
+        logger.warning(
+            f"Spoken backchannel warm-up unavailable ({type(exc).__name__}); "
+            "continuing without cached clips"
+        )
 
 
 def build_audio_in_filter(config: Any) -> Any:
@@ -516,7 +629,11 @@ def build_pipeline(
             "SpokenTextSanitizerProcessor", *_project_modules("chat_llm")
         )
         processors.append(sanitizer_cls())
-    processors.extend([tts, transport.output()])
+    processors.append(tts)
+    spoken_backchannel = _make_spoken_backchannel(config)
+    if spoken_backchannel is not None:
+        processors.append(spoken_backchannel)
+    processors.append(transport.output())
     processors.extend(post_output_processors)
 
     backchannel = None
@@ -586,6 +703,7 @@ def build_pipeline(
         job_manager=job_manager if async_tools_active else None,
         attention_gate=attention_gate,
         audio_in_filter=audio_in_filter,
+        spoken_backchannel=spoken_backchannel,
     )
     # Keep convenient handles for entrypoints without expanding the public
     # dataclass contract.
@@ -594,6 +712,7 @@ def build_pipeline(
     built.wobbler = wobbler
     built.telemetry_collector = collector
     built.result_injector = result_injector
+    built._environ = env
     return built
 
 
@@ -619,6 +738,7 @@ async def run_built_pipeline(built: BuiltPipeline) -> None:
     if whisker_server is not None:
         workers.append(whisker_server)
     try:
+        await _warm_spoken_backchannel(built)
         await built.runner.add_workers(*workers)
         await built.runner.run()
     finally:

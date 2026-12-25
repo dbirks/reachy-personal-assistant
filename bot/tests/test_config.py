@@ -205,6 +205,35 @@ class TestEnvOverrides(unittest.TestCase):
         self.assertEqual(loaded.turn.detector, "smart_turn")
         self.assertEqual(loaded.transport, "reachy_local")
 
+    def test_spoken_backchannel_and_doa_env_overrides(self):
+        loaded = cfg.load_config(
+            profile="mock",
+            environ={
+                "BOT_SPOKEN_BACKCHANNEL": "1",
+                "BOT_THINKING_FILLER": "true",
+                "BOT_ATTENTION_USE_DOA": "yes",
+            },
+        )
+        self.assertTrue(loaded.turn.spoken_backchannel)
+        self.assertTrue(loaded.turn.thinking_filler_enabled)
+        self.assertTrue(loaded.attention.use_doa)
+
+        loaded = cfg.load_config(
+            profile="mock",
+            environ={
+                "BOT_SPOKEN_BACKCHANNEL": "off",
+                "BOT_THINKING_FILLER": "0",
+                "BOT_ATTENTION_USE_DOA": "false",
+            },
+        )
+        self.assertFalse(loaded.turn.spoken_backchannel)
+        self.assertFalse(loaded.turn.thinking_filler_enabled)
+        self.assertFalse(loaded.attention.use_doa)
+        with self.assertRaises(ValueError):
+            cfg.load_config(
+                profile="mock", environ={"BOT_SPOKEN_BACKCHANNEL": "maybe"}
+            )
+
     def test_reachy_and_whisker_overrides(self):
         env = {
             "REACHY_MODE": "robot",
@@ -333,6 +362,9 @@ class TestNewDefaults(unittest.TestCase):
         self.assertEqual(turn.vad_confidence, 0.65)
         self.assertEqual(turn.vad_start_secs, 0.18)
         self.assertEqual(turn.vad_stop_secs, 0.25)
+        self.assertFalse(turn.spoken_backchannel)
+        self.assertFalse(turn.thinking_filler_enabled)
+        self.assertEqual(turn.thinking_delay_ms, 750.0)
 
     def test_attention_defaults(self):
         attention = cfg.AttentionConfig()
@@ -343,6 +375,7 @@ class TestNewDefaults(unittest.TestCase):
         )
         self.assertEqual(attention.engagement_window_secs, 20.0)
         self.assertTrue(attention.use_daemon_gaze)
+        self.assertFalse(attention.use_doa)
         self.assertEqual(cfg.BotConfig().attention, attention)
 
     def test_audio_filter_defaults(self):

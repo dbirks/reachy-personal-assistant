@@ -19,6 +19,7 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from telemetry.turn_metrics import TurnTelemetryProcessor
 from turn.backchannel import BackchannelReactionProcessor
+from turn.spoken_backchannel import SpokenBackchannelProcessor
 
 import main
 import pipeline_factory as factory
@@ -345,6 +346,64 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         provider_cls.assert_not_called()
         self.assertIsNone(gate_cls.call_args.kwargs["gaze_provider"])
         self.assertIsNotNone(built.attention_gate)
+
+    async def test_spoken_backchannel_order_and_mock_warmup(self):
+        self.config.turn.spoken_backchannel = True
+        self.config.turn.thinking_filler_enabled = True
+        self.config.turn.thinking_delay_ms = 125.0
+        built = self.build()
+        processors = self.processor_sequence(built)
+        spoken = built.spoken_backchannel
+        self.assertIsInstance(spoken, SpokenBackchannelProcessor)
+        output_index = processors.index(self.transport.output_processor)
+        self.assertIs(processors[output_index - 1], spoken)
+        self.assertIs(processors[output_index - 2], self.tts)
+        self.assertTrue(spoken.enabled)
+        self.assertTrue(spoken.thinking_filler_enabled)
+        self.assertEqual(spoken.thinking_delay_ms, 125.0)
+        self.assertEqual(len(spoken.clip_bank), 0)
+
+        built.runner = SimpleNamespace(add_workers=AsyncMock(), run=AsyncMock())
+        await factory.run_built_pipeline(built)
+        self.assertEqual(len(spoken.clip_bank), 5)
+        built.runner.run.assert_awaited_once()
+
+    async def test_http_backchannel_warmup_uses_config_once(self):
+        self.config.tts.provider = "openai_http"
+        self.config.tts.base_url = "http://localhost:8000/v1"
+        self.config.tts.voice = "test-voice"
+        self.config.turn.spoken_backchannel = True
+        bank = SimpleNamespace(warm_from_http_tts=AsyncMock())
+        built = SimpleNamespace(
+            spoken_backchannel=SimpleNamespace(clip_bank=bank),
+            config=self.config,
+            _environ={},
+        )
+        await factory._warm_spoken_backchannel(built)
+        await factory._warm_spoken_backchannel(built)
+        bank.warm_from_http_tts.assert_awaited_once()
+        kwargs = bank.warm_from_http_tts.await_args.kwargs
+        self.assertEqual(kwargs["base_url"], "http://localhost:8000/v1")
+        self.assertEqual(kwargs["voice"], "test-voice")
+        self.assertIn("mm-hm", bank.warm_from_http_tts.await_args.args[0])
+
+    async def test_attention_gate_wires_doa_for_robot(self):
+        self.config.attention.mode = "wake_only"
+        self.config.attention.use_daemon_gaze = False
+        self.config.attention.use_doa = True
+        self.config.robot.mode = "robot"
+        provider = object()
+        gate = MarkerProcessor("attention")
+        provider_cls = Mock(return_value=provider)
+        gate_cls = Mock(return_value=gate)
+        with (
+            patch.object(factory, "ReachyDoAProvider", provider_cls),
+            patch.object(factory, "AttentionGateProcessor", gate_cls),
+        ):
+            built = self.build()
+        provider_cls.assert_called_once_with()
+        self.assertIs(gate_cls.call_args.kwargs["doa_provider"], provider)
+        self.assertIs(built.attention_gate, gate)
 
     async def test_audio_filter_fallback_injection_and_attachment(self):
         self.assertIsNone(factory.build_audio_in_filter(self.config))

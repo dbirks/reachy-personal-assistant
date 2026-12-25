@@ -129,6 +129,9 @@ class TurnConfig(_BaseConfig):
     euphon_reaction_rate: Literal["off", "low", "medium", "high"] = "low"
     duplexturn_threshold: float = 0.35
     duplexturn_model_path: str | None = None
+    spoken_backchannel: bool = False
+    thinking_filler_enabled: bool = False
+    thinking_delay_ms: float = 750.0
 
 
 class AttentionConfig(_BaseConfig):
@@ -149,6 +152,8 @@ class AttentionConfig(_BaseConfig):
     engagement_window_secs: float = 20.0
     #: Use the robot daemon's gaze stream (when available) for engagement.
     use_daemon_gaze: bool = True
+    #: Use the Reachy microphone array's direction-of-arrival signal.
+    use_doa: bool = False
 
 
 class AudioFilterConfig(_BaseConfig):
@@ -207,6 +212,21 @@ def _env_value(environ: Mapping[str, str], key: str) -> str | None:
     return value or None
 
 
+def _bool_override(
+    environ: Mapping[str, str], key: str, current: bool
+) -> bool:
+    """Apply a boolean-like environment override, or retain ``current``."""
+    value = _env_value(environ, key)
+    if value is None:
+        return current
+    lowered = value.lower()
+    if lowered in _TRUTHY:
+        return True
+    if lowered in _FALSY:
+        return False
+    raise ValueError(f"{key} must be a boolean-like value, got {value!r}")
+
+
 def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
     """Apply env overrides in place when the variable is set and non-empty."""
     base_url = _env_value(environ, "OPENAI_BASE_URL")
@@ -249,6 +269,12 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
             )
     if (v := _env_value(environ, "BOT_TURN_DETECTOR")) is not None:
         cfg.turn.detector = v  # type: ignore[assignment]
+    cfg.turn.spoken_backchannel = _bool_override(
+        environ, "BOT_SPOKEN_BACKCHANNEL", cfg.turn.spoken_backchannel
+    )
+    cfg.turn.thinking_filler_enabled = _bool_override(
+        environ, "BOT_THINKING_FILLER", cfg.turn.thinking_filler_enabled
+    )
     if (v := _env_value(environ, "BOT_VAD_MIN_VOLUME")) is not None:
         cfg.turn.vad_min_volume = float(v)
     if (v := _env_value(environ, "BOT_VAD_CONFIDENCE")) is not None:
@@ -259,6 +285,9 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
         cfg.transport = v  # type: ignore[assignment]
     if (v := _env_value(environ, "BOT_ATTENTION_MODE")) is not None:
         cfg.attention.mode = v  # type: ignore[assignment]
+    cfg.attention.use_doa = _bool_override(
+        environ, "BOT_ATTENTION_USE_DOA", cfg.attention.use_doa
+    )
     if (v := _env_value(environ, "BOT_AUDIO_FILTER")) is not None:
         cfg.audio_filter.provider = v  # type: ignore[assignment]
     if (v := _env_value(environ, "BOT_ENGAGEMENT_WINDOW_SECS")) is not None:

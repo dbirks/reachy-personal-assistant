@@ -11,10 +11,20 @@ from .gaze_source import (
     ReachyDaemonGazeProvider,
     StaticGazeProvider,
 )
+from .doa_source import (
+    DoAProvider,
+    DoAReading,
+    ReachyDoAProvider,
+    StaticDoAProvider,
+)
 
 __all__ = [
     "DEFAULT_WAKE_NAMES",
     "AttentionGateProcessor",
+    "DoAProvider",
+    "DoAReading",
+    "ReachyDoAProvider",
+    "StaticDoAProvider",
     "GazeProvider",
     "GazeReading",
     "ReachyDaemonGazeProvider",

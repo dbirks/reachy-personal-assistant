@@ -14,6 +14,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
+from .doa_source import DoAProvider
 from .gaze_source import GazeProvider
 
 LOGGER = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ class AttentionGateProcessor(FrameProcessor):
         mode: Literal["open", "wake_or_gaze", "wake_only", "conference"] = "open",
         wake_names: Sequence[str] = DEFAULT_WAKE_NAMES,
         gaze_provider: GazeProvider | None = None,
+        doa_provider: DoAProvider | None = None,
         engagement_window_secs: float = 20.0,
         clock: Callable[[], float] = time.monotonic,
         **kwargs,
@@ -48,6 +50,7 @@ class AttentionGateProcessor(FrameProcessor):
         self.mode = mode
         self.wake_names = tuple(wake_names)
         self.gaze_provider = gaze_provider
+        self.doa_provider = doa_provider
         self.engagement_window_secs = engagement_window_secs
         self._clock = clock
         self._last_engaged_ts = float("-inf")
@@ -56,6 +59,7 @@ class AttentionGateProcessor(FrameProcessor):
         self._wake_hits = 0
         self._gaze_hits = 0
         self._window_hits = 0
+        self._doa_rejected_count = 0
 
     def get_stats(self) -> dict:
         now = self._clock()
@@ -66,6 +70,7 @@ class AttentionGateProcessor(FrameProcessor):
             "wake_hits": self._wake_hits,
             "gaze_hits": self._gaze_hits,
             "window_hits": self._window_hits,
+            "doa_rejected_count": self._doa_rejected_count,
             "is_engaged": now - self._last_engaged_ts <= self.engagement_window_secs,
         }
 
@@ -85,13 +90,30 @@ class AttentionGateProcessor(FrameProcessor):
             if self.gaze_provider is not None
             else False
         )
+        self._gaze_hits += int(looking)
+        doa = None
+        if self.doa_provider is not None:
+            try:
+                doa = self.doa_provider.current_doa()
+            except Exception:
+                # A provider failure must not take down transcript processing.
+                doa = None
+        if (
+            doa is not None
+            and doa.speech_detected
+            and not doa.is_frontal
+            and not has_wake
+            and not in_window
+        ):
+            self._doa_rejected_count += 1
+            return False
+        frontal_confirmation = bool(doa is not None and doa.is_frontal and looking)
         if self.mode == "wake_or_gaze":
-            accepted = has_wake or looking or in_window
+            accepted = has_wake or looking or in_window or frontal_confirmation
         else:
-            accepted = has_wake or (
+            accepted = has_wake or frontal_confirmation or (
                 looking and (in_window or len(text.split()) >= 2)
             )
-        self._gaze_hits += int(looking)
         return accepted
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
