@@ -1,0 +1,299 @@
+"""Hardware-independent tests for Reachy service, processor, and transport."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import numpy as np
+from pipecat.frames.frames import (
+    InterruptionFrame,
+    OutputAudioRawFrame,
+    TTSAudioRawFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection
+
+from services.processor import ReachyWobblerProcessor
+from services.reachy_service import ReachyService
+from services.reachy_transport import ReachyLocalTransport
+
+try:
+    from pipecat_euphon_vad_r.frames import EuphonEventFrame
+except ImportError:  # Euphon is an optional integration.
+    EuphonEventFrame = None
+
+
+class FakeMotionManager:
+    def __init__(self, robot):
+        self.robot = robot
+        self.offsets = []
+        self.listening = []
+        self.moves = []
+        self.stopped = False
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.stopped = True
+
+    def set_speech_offsets(self, offsets):
+        self.offsets.append(offsets)
+
+    def set_listening(self, listening):
+        self.listening.append(listening)
+
+    def queue_move(self, move):
+        self.moves.append(move)
+
+    def set_moving_state(self, duration):
+        self.moving_duration = duration
+
+    def get_status(self):
+        return {"queue_size": len(self.moves)}
+
+
+class FakeWobbler:
+    def __init__(self, callback):
+        self.callback = callback
+        self.feeds = []
+        self.reset_count = 0
+        self.stopped = False
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.stopped = True
+
+    def feed(self, audio):
+        self.feeds.append(audio)
+
+    def reset(self):
+        self.reset_count += 1
+
+
+class FakeRobot:
+    def __init__(self):
+        self.client = SimpleNamespace(disconnect=Mock())
+
+    def get_current_head_pose(self):
+        return np.eye(4, dtype=np.float32)
+
+    def get_current_joint_positions(self):
+        return np.eye(4, dtype=np.float32), (0.0, 0.0)
+
+
+class FakeProcessorService:
+    def __init__(self):
+        self.connected = True
+        self.audio = []
+        self.stops = 0
+        self.listening = []
+        self.nods = 0
+        self.speaking = []
+
+    def connect(self):
+        self.connected = True
+        return True
+
+    def set_speaking(self, speaking):
+        self.speaking.append(speaking)
+
+    def feed_audio(self, audio, sample_rate=24000):
+        self.audio.append((base64.b64decode(audio), sample_rate))
+
+    def stop_speaking_motion(self):
+        self.stops += 1
+
+    def set_listening_pose(self, listening=True):
+        self.listening.append(listening)
+
+    def trigger_backchannel_nod(self):
+        self.nods += 1
+        return True
+
+
+class FakeMedia:
+    def __init__(self, input_rate=16000, output_rate=24000):
+        self.input_rate = input_rate
+        self.output_rate = output_rate
+        self.input_samples = []
+        self.played = []
+        self.stop_playing_count = 0
+
+    def start_recording(self):
+        pass
+
+    def stop_recording(self):
+        pass
+
+    def start_playing(self):
+        pass
+
+    def stop_playing(self):
+        self.stop_playing_count += 1
+
+    def get_audio_sample(self):
+        return self.input_samples.pop(0) if self.input_samples else None
+
+    def push_audio_sample(self, samples):
+        self.played.append(np.array(samples, copy=True))
+
+    def get_input_audio_samplerate(self):
+        return self.input_rate
+
+    def get_output_audio_samplerate(self):
+        return self.output_rate
+
+
+class ReachyServiceTests(unittest.TestCase):
+    def test_mock_connect_does_not_call_sdk(self):
+        factory = Mock(side_effect=AssertionError("SDK must not be called"))
+        service = ReachyService(mode="mock", robot_factory=factory)
+        self.assertTrue(service.connected)
+        self.assertTrue(service.connect())
+        factory.assert_not_called()
+        self.assertEqual(service.get_status()["mode"], "mock")
+
+    def test_robot_and_sim_factory_arguments(self):
+        for mode, expected_sim in (("robot", False), ("sim", True)):
+            with self.subTest(mode=mode):
+                captured = {}
+
+                def factory(**kwargs):
+                    captured.update(kwargs)
+                    return FakeRobot()
+
+                with (
+                    patch("services.reachy_service.MovementManager", FakeMotionManager),
+                    patch("services.reachy_service.HeadWobbler", FakeWobbler),
+                ):
+                    service = ReachyService(mode=mode, robot_factory=factory)
+                    self.assertTrue(service.connect())
+                self.assertIs(captured["use_sim"], expected_sim)
+                self.assertIs(captured["spawn_daemon"], False)
+                self.assertEqual(captured["connection_mode"], "localhost_only")
+                service.disconnect()
+
+    def test_stop_resets_wobbler_and_offsets(self):
+        service = ReachyService(mode="mock")
+        service.wobbler = FakeWobbler(lambda offsets: None)
+        service.motion_manager = FakeMotionManager(FakeRobot())
+        service.stop_speaking_motion()
+        self.assertEqual(service.wobbler.reset_count, 1)
+        self.assertEqual(service.motion_manager.offsets[-1], (0.0,) * 6)
+
+    def test_backchannel_cooldown_and_speaking_suppression(self):
+        service = ReachyService(mode="mock")
+        with patch("services.reachy_service.time.monotonic", side_effect=[10.0, 11.0]):
+            self.assertTrue(service.trigger_backchannel_nod())
+            self.assertFalse(service.trigger_backchannel_nod())
+        service.set_speaking(True)
+        with patch("services.reachy_service.time.monotonic", return_value=20.0):
+            self.assertFalse(service.trigger_backchannel_nod())
+
+    def test_unreachable_daemon_fails_gracefully(self):
+        service = ReachyService(
+            mode="robot", robot_factory=Mock(side_effect=RuntimeError("unavailable"))
+        )
+        self.assertFalse(service.connect())
+        self.assertFalse(service.connected)
+
+
+
+class ReachyProcessorTests(unittest.IsolatedAsyncioTestCase):
+    async def run_frame(self, processor, frame):
+        processor.push_frame = AsyncMock()
+        processor._start_interruption = AsyncMock()
+        await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+    async def test_tts_audio_feeds_wobbler(self):
+        service = FakeProcessorService()
+        processor = ReachyWobblerProcessor(service=service, auto_connect=False)
+        audio = b"\x01\x00" * 160
+        await self.run_frame(
+            processor, TTSAudioRawFrame(audio=audio, sample_rate=24000, num_channels=1)
+        )
+        self.assertEqual(service.audio, [(audio, 24000)])
+
+    async def test_interruption_stops_motion_and_listens(self):
+        service = FakeProcessorService()
+        processor = ReachyWobblerProcessor(service=service, auto_connect=False)
+        await self.run_frame(processor, InterruptionFrame())
+        self.assertEqual(service.stops, 1)
+        self.assertEqual(service.listening[-1], True)
+        self.assertFalse(processor.bot_is_speaking)
+
+    @unittest.skipIf(EuphonEventFrame is None, "Euphon is not installed")
+    async def test_backchannel_event_triggers_nod(self):
+        service = FakeProcessorService()
+        processor = ReachyWobblerProcessor(service=service, auto_connect=False)
+        await self.run_frame(processor, EuphonEventFrame(event="backchannel"))
+        self.assertEqual(service.nods, 1)
+
+
+
+
+class ReachyTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fake_microphone_emits_int16_mono_frames(self):
+        media = FakeMedia(input_rate=16000)
+        media.input_samples.append(
+            np.array([[0.5, -0.5], [0.25, 0.25], [0.0, 0.0], [0.1, -0.1]], dtype=np.float32)
+        )
+        input_transport = ReachyLocalTransport(media).input()
+        frames = []
+
+        async def capture(frame):
+            frames.append(frame)
+            input_transport._running = False
+
+        input_transport.push_audio_frame = capture
+        input_transport._running = True
+        await input_transport._poll_audio()
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0].sample_rate, 16000)
+        self.assertEqual(frames[0].num_channels, 1)
+        self.assertEqual(len(frames[0].audio), 8)
+        self.assertEqual(np.frombuffer(frames[0].audio, dtype=np.int16).dtype, np.int16)
+
+    async def test_output_is_float32_and_reaches_media(self):
+        media = FakeMedia(output_rate=24000)
+        output = ReachyLocalTransport(media).output()
+        output._running = True
+        output._playback_task = asyncio.create_task(output._playback_loop())
+        pcm = np.linspace(-32768, 32767, 160, dtype=np.int16).tobytes()
+        await output.write_frame(
+            OutputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1)
+        )
+        for _ in range(100):
+            if media.played:
+                break
+            await asyncio.sleep(0.005)
+        self.assertTrue(media.played)
+        self.assertEqual(media.played[0].dtype, np.float32)
+        self.assertEqual(media.played[0].size, 240)
+        output._playback_task.cancel()
+        await asyncio.gather(output._playback_task, return_exceptions=True)
+
+    async def test_interruption_flushes_bounded_output_queue(self):
+        media = FakeMedia()
+        output = ReachyLocalTransport(media, max_output_queue=2).output()
+        pcm = b"\x00\x00" * 160
+        for _ in range(2):
+            await output.write_frame(
+                OutputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1)
+            )
+        output.push_frame = AsyncMock()
+        output._start_interruption = AsyncMock()
+        output._handle_frame = AsyncMock()
+        await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        self.assertEqual(output._playback_queue.qsize(), 0)
+        self.assertGreaterEqual(media.stop_playing_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

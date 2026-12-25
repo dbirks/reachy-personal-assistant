@@ -1,164 +1,345 @@
-import threading
+"""Reachy Mini connection and bounded motion services.
+
+The service never requires hardware in mock mode. Real and simulated modes use
+the same movement and wobbler implementations as the original assistant.
+"""
+
+from __future__ import annotations
+
+import base64
 import logging
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
 from reachy_mini import ReachyMini
+from reachy_mini.utils import create_head_pose
+
+from .dance_emotion_moves import GotoQueueMove
 from .moves import MovementManager
 from .wobbler import HeadWobbler
-from .dance_emotion_moves import GotoQueueMove
-from reachy_mini.utils import create_head_pose
 
 logger = logging.getLogger(__name__)
 
+
+def _resample_pcm16(pcm: np.ndarray, sample_rate: int, target_rate: int = 16000) -> np.ndarray:
+    """Resample mono signed 16-bit PCM without changing its duration."""
+    if sample_rate <= 0:
+        raise ValueError("sample_rate must be positive")
+    if sample_rate == target_rate or not pcm.size:
+        return pcm.astype(np.int16, copy=False)
+    output_size = max(1, int(round(pcm.size * target_rate / sample_rate)))
+    source = pcm.astype(np.float32)
+    source_times = np.arange(pcm.size, dtype=np.float32) / sample_rate
+    target_times = np.arange(output_size, dtype=np.float32) / target_rate
+    resampled = np.interp(target_times, source_times, source)
+    return np.clip(np.rint(resampled), -32768, 32767).astype(np.int16)
+
+
 class ReachyService:
+    """Own a Reachy client and its optional motion workers."""
+
     _instance = None
     _lock = threading.Lock()
+    NOD_COOLDOWN_SECS = 2.5
 
-    def __init__(self, host='localhost'):
+    def __init__(
+        self,
+        mode: str = "mock",
+        host: str = "127.0.0.1",
+        port: int = 8000,
+        media_backend: str = "no_media",
+        timeout: float = 5.0,
+        robot_factory: Callable[..., Any] | None = None,
+    ):
+        if mode not in {"mock", "sim", "robot"}:
+            raise ValueError("mode must be 'mock', 'sim', or 'robot'")
+        self.mode = mode
+        self.host = host
+        self.port = port
+        self.media_backend = media_backend
+        self.timeout = timeout
+        self.robot_factory = robot_factory
         self.robot = None
         self.motion_manager = None
         self.wobbler = None
-        self.host = host
-        self.connected = False
+        self.connected = mode == "mock"
+        self._listening = True
+        self._bot_is_speaking = False
+        self._nod_count = 0
+        self._last_nod_at = float("-inf")
+        self._events: deque[tuple[str, dict[str, Any]]] = deque(maxlen=128)
+        self.events = self._events
+        self._state_lock = threading.Lock()
 
     @classmethod
-    def get_instance(cls):
+    def get_instance(
+        cls,
+        mode: str = "mock",
+        host: str = "127.0.0.1",
+        port: int = 8000,
+        media_backend: str = "no_media",
+        timeout: float = 5.0,
+        robot_factory: Callable[..., Any] | None = None,
+    ) -> "ReachyService":
+        """Return the process-wide service for legacy callers."""
         with cls._lock:
             if cls._instance is None:
-                cls._instance = ReachyService()
-        return cls._instance
+                cls._instance = cls(
+                    mode=mode,
+                    host=host,
+                    port=port,
+                    media_backend=media_backend,
+                    timeout=timeout,
+                    robot_factory=robot_factory,
+                )
+            return cls._instance
 
-    def connect(self):
-        # If already connected, return
+    def _record(self, event: str, **details: Any) -> None:
+        """Record metadata only; never retain audio or transcripts."""
+        self._events.append((event, details))
+
+    def connect(self) -> bool:
+        """Connect without raising when a daemon or robot is unavailable."""
         if self.connected:
-            logger.debug("Reachy already connected")
-            return
-            
-        # If previously disconnected, clean up any leftover state
+            return True
         if self.robot or self.motion_manager or self.wobbler:
-            logger.info("Cleaning up previous Reachy connection...")
             self.disconnect()
-            
+        if self.mode == "mock":
+            self.connected = True
+            self._record("connect")
+            return True
+
+        factory = self.robot_factory or ReachyMini
         try:
-            import os
-            import time
-            
-            # Verify DISPLAY is set
-            display = os.getenv('DISPLAY')
-            logger.info(f"DISPLAY environment variable: {display}")
-            
-            # Give Xvfb extra time to stabilize
-            logger.info("Waiting for display to be ready...")
-            time.sleep(3)
-            
-            logger.info(f"Starting Reachy Mini daemon (expecting sim mode)...")
-            
-            self.robot = ReachyMini(
-                use_sim=True,
+            self.robot = factory(
+                use_sim=self.mode == "sim",
                 spawn_daemon=False,
-                localhost_only=False,     
-                timeout=15.0,          # Increased timeout
-                log_level='DEBUG'      
+                host=self.host,
+                port=self.port,
+                connection_mode="localhost_only",
+                media_backend=self.media_backend,
+                timeout=self.timeout,
             )
-            logger.info("Successfully connected to Reachy Mini daemon")
-            
-            # 1. Initialize Motor Cortex (Background Thread)
             self.motion_manager = MovementManager(self.robot)
-            self.motion_manager.start() 
-            
-            # 2. Initialize Auditory Cortex (Links Audio -> Motion)
+            self.motion_manager.start()
             self.wobbler = HeadWobbler(self.motion_manager.set_speech_offsets)
             self.wobbler.start()
-            
             self.connected = True
-            logger.info("Reachy Service Started: Breathing & Sway active.")
-        except Exception as e:
-            import traceback
-            logger.warning(f"Reachy Mini daemon not available: {e}")
-            logger.warning(f"Full traceback: {traceback.format_exc()}")
-            logger.warning("Pipeline will continue without Reachy robot control.")
-            logger.warning("To enable Reachy: start daemon with 'mjpython -m reachy_mini.daemon.app.main --sim --no-localhost-only'")
-            
-            # Clean up partial robot object to avoid destructor errors
-            self.robot = None
-            # Don't raise - allow pipeline to run without Reachy
+            self._listening = True
+            logger.info("Reachy %s mode connected", self.mode)
+            return True
+        except Exception as exc:
+            logger.warning("Reachy %s mode unavailable: %s", self.mode, exc)
+            self.disconnect()
+            return False
 
-    def feed_audio(self, audio_chunk_base64):
-        """Feeds audio from TTS to the wobble engine."""
-        if self.wobbler:
-            logger.info("Feeding audio to Reachy")
-            self.wobbler.feed(audio_chunk_base64)
-    
-    def set_listening_pose(self):
-        """Sets robot back to listening/idle pose."""
-        if self.motion_manager:
-            self.motion_manager.set_listening(True)
-            logger.info("Reachy set to listening pose")
-
-    def look_at(self, direction: str):
-        """Maps semantic direction to robot pose."""
-        if not self.connected or not self.motion_manager or not self.robot:
-            logger.debug(f"Reachy not connected - ignoring look_at({direction})")
+    def feed_audio(self, audio_chunk_base64: str, sample_rate: int = 24000) -> None:
+        """Feed mono PCM to the wobbler at its native 16 kHz rate."""
+        if not self.connected:
             return
+        try:
+            raw = base64.b64decode(audio_chunk_base64)
+            pcm = np.frombuffer(raw, dtype=np.int16)
+            if not pcm.size:
+                return
+            pcm = _resample_pcm16(pcm, sample_rate)
+            if self.mode == "mock":
+                self._record("audio", sample_rate=sample_rate, samples=int(pcm.size))
+                return
+            if self.wobbler is not None:
+                encoded = base64.b64encode(pcm.tobytes()).decode("ascii")
+                self.wobbler.feed(encoded)
+        except Exception as exc:
+            logger.warning("Could not feed audio to Reachy wobbler: %s", exc)
 
-        # Mapping adapted from Reachy tools
-        DELTAS = {
+    @property
+    def bot_is_speaking(self) -> bool:
+        """Public speaking state for legacy/direct callers."""
+        return self._bot_is_speaking
+
+    @bot_is_speaking.setter
+    def bot_is_speaking(self, speaking: bool) -> None:
+        self._bot_is_speaking = bool(speaking)
+
+    def set_speaking(self, speaking: bool) -> None:
+        """Update the state used to suppress backchannel motion."""
+        with self._state_lock:
+            self._bot_is_speaking = bool(speaking)
+
+    def stop_speaking_motion(self) -> None:
+        """Discard queued speech audio and immediately zero speech sway."""
+        with self._state_lock:
+            self._bot_is_speaking = False
+        if self.wobbler is not None:
+            try:
+                self.wobbler.reset()
+            except Exception as exc:
+                logger.warning("Could not reset Reachy wobbler: %s", exc)
+        if self.motion_manager is not None:
+            try:
+                self.motion_manager.set_speech_offsets((0.0,) * 6)
+            except Exception as exc:
+                logger.warning("Could not clear Reachy speech offsets: %s", exc)
+        self._record("stop_speaking")
+
+    def set_listening_pose(self, listening: bool = True) -> None:
+        """Set the bounded listening/idle pose state."""
+        self._listening = bool(listening)
+        if self.motion_manager is not None:
+            try:
+                self.motion_manager.set_listening(self._listening)
+            except Exception as exc:
+                logger.warning("Could not set Reachy listening pose: %s", exc)
+        self._record("listening", listening=self._listening)
+
+    def trigger_backchannel_nod(self) -> bool:
+        """Queue a small, rate-limited head nod when it is safe to move."""
+        now = time.monotonic()
+        with self._state_lock:
+            if (
+                not self.connected
+                or self._bot_is_speaking
+                or not self._listening
+                or now - self._last_nod_at < self.NOD_COOLDOWN_SECS
+            ):
+                return False
+            self._last_nod_at = now
+
+        if self.mode == "mock":
+            with self._state_lock:
+                self._nod_count += 1
+            self._record("backchannel_nod")
+            return True
+        if not self.robot or self.motion_manager is None:
+            return False
+
+        try:
+            current_head = self.robot.get_current_head_pose()
+            _, current_antennas = self.robot.get_current_joint_positions()
+            antennas = (float(current_antennas[0]), float(current_antennas[1]))
+            neutral = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
+            nodded = create_head_pose(0, 0, 0, 0, 6, 0, degrees=True)
+            first = GotoQueueMove(
+                target_head_pose=nodded,
+                start_head_pose=current_head,
+                target_antennas=antennas,
+                start_antennas=antennas,
+                target_body_yaw=0,
+                start_body_yaw=0,
+                duration=0.175,
+            )
+            second = GotoQueueMove(
+                target_head_pose=neutral,
+                start_head_pose=nodded,
+                target_antennas=antennas,
+                start_antennas=antennas,
+                target_body_yaw=0,
+                start_body_yaw=0,
+                duration=0.175,
+            )
+            self.motion_manager.queue_move(first)
+            self.motion_manager.queue_move(second)
+            self.motion_manager.set_moving_state(0.35)
+            with self._state_lock:
+                self._nod_count += 1
+            self._record("backchannel_nod")
+            return True
+        except Exception as exc:
+            logger.warning("Reachy backchannel nod failed: %s", exc)
+            return False
+
+    def look_at(self, direction: str) -> None:
+        """Map a semantic direction to the existing bounded head poses."""
+        deltas = {
             "left": (0, 0, 0, 0, 0, 40),
             "right": (0, 0, 0, 0, 0, -40),
             "up": (0, 0, 0, 0, -30, 0),
             "down": (0, 0, 0, 0, 30, 0),
             "front": (0, 0, 0, 0, 0, 0),
-        }
-        deltas = DELTAS.get(direction, DELTAS["front"])
-        
+        }.get(direction, (0, 0, 0, 0, 0, 0))
+        if self.mode == "mock":
+            self._record("look_at", direction=direction)
+            return
+        if not self.connected or not self.robot or self.motion_manager is None:
+            logger.debug("Reachy not connected; ignoring look_at(%s)", direction)
+            return
         try:
-            target_pose = create_head_pose(*deltas, degrees=True)
-            current_head_pose = self.robot.get_current_head_pose()
+            target_head = create_head_pose(*deltas, degrees=True)
+            current_head = self.robot.get_current_head_pose()
             _, current_antennas = self.robot.get_current_joint_positions()
-
-            goto_move = GotoQueueMove(
-                target_head_pose=target_pose,
-                start_head_pose=current_head_pose,
+            move = GotoQueueMove(
+                target_head_pose=target_head,
+                start_head_pose=current_head,
                 target_antennas=(0, 0),
                 start_antennas=(current_antennas[0], current_antennas[1]),
-                target_body_yaw=0, 
+                target_body_yaw=0,
                 start_body_yaw=0,
-                duration=1.0
+                duration=1.0,
             )
-            self.motion_manager.queue_move(goto_move)
+            self.motion_manager.queue_move(move)
             self.motion_manager.set_moving_state(1.0)
-            logger.info(f"Reachy looking {direction}")
-        except Exception as e:
-            logger.error(f"Look at failed: {e}")
+            self._record("look_at", direction=direction)
+        except Exception as exc:
+            logger.warning("Reachy look_at failed: %s", exc)
 
-    def disconnect(self):
-        """Disconnect and cleanup Reachy resources."""
-        if not self.connected:
-            return
-            
-        logger.info("Disconnecting Reachy service...")
-        
-        # Stop background threads
-        if self.motion_manager:
-            self.motion_manager.stop()
-        if self.wobbler:
-            self.wobbler.stop()
-        
-        # Disconnect robot
-        if self.robot:
+    def disconnect(self) -> None:
+        """Stop workers and disconnect safely, including partial connections."""
+        if self.wobbler is not None:
             try:
-                # The robot client should disconnect gracefully
-                if hasattr(self.robot, 'client') and self.robot.client:
-                    self.robot.client.disconnect()
-            except Exception as e:
-                logger.warning(f"Error disconnecting robot: {e}")
-        
-        # Reset state
-        self.robot = None
+                self.wobbler.stop()
+            except Exception as exc:
+                logger.warning("Error stopping Reachy wobbler: %s", exc)
+        if self.motion_manager is not None:
+            try:
+                self.motion_manager.stop()
+            except Exception as exc:
+                logger.warning("Error stopping Reachy movement manager: %s", exc)
+
+        robot, self.robot = self.robot, None
+        if robot is not None:
+            try:
+                client = getattr(robot, "client", None)
+                if client is not None and hasattr(client, "disconnect"):
+                    client.disconnect()
+                elif hasattr(robot, "disconnect"):
+                    robot.disconnect()
+            except Exception as exc:
+                logger.warning("Error disconnecting Reachy robot: %s", exc)
+
         self.motion_manager = None
         self.wobbler = None
         self.connected = False
-        
-        logger.info("Reachy service disconnected")
-    
-    def stop(self):
-        """Alias for disconnect for backwards compatibility."""
+        self._bot_is_speaking = False
+        self._record("disconnect")
+
+    @property
+    def media(self) -> Any:
+        """Expose the connected robot's media manager for direct audio mode."""
+        return getattr(self.robot, "media", None)
+
+    def get_status(self) -> dict[str, Any]:
+        """Return serializable connection and motion status."""
+        status: dict[str, Any] = {
+            "mode": self.mode,
+            "connected": self.connected,
+            "listening": self._listening,
+            "speaking": self._bot_is_speaking,
+            "nod_count": self._nod_count,
+            "event_count": len(self._events),
+            "last_event": self._events[-1][0] if self._events else None,
+            "events": list(self._events),
+        }
+        if self.motion_manager is not None:
+            try:
+                status["motion_manager"] = self.motion_manager.get_status()
+            except Exception as exc:
+                status["motion_manager_error"] = str(exc)
+        return status
+
+    def stop(self) -> None:
+        """Backwards-compatible alias for disconnect."""
         self.disconnect()
