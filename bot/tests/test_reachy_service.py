@@ -15,7 +15,9 @@ from pipecat.frames.frames import (
     TTSAudioRawFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
+from reachy_mini.utils import create_head_pose
 
+from services.moves import BreathingMove, CONTROL_LOOP_FREQUENCY_HZ
 from services.processor import ReachyWobblerProcessor
 from services.reachy_service import ReachyService
 from services.reachy_transport import ReachyLocalTransport
@@ -148,6 +150,43 @@ class FakeMedia:
 
     def get_output_audio_samplerate(self):
         return self.output_rate
+
+
+class BreathingMoveTests(unittest.TestCase):
+    def test_control_loop_matches_reachy_servo_rate(self):
+        self.assertEqual(CONTROL_LOOP_FREQUENCY_HZ, 50.0)
+
+    def test_breathing_is_bounded_and_smooth_for_twelve_seconds(self):
+        start_pose = create_head_pose(
+            x=0.01, y=0.0, z=0.005, roll=1.0, pitch=-2.0, yaw=3.0,
+            degrees=True, mm=False,
+        )
+        move = BreathingMove(start_pose, (0.1, -0.1), interpolation_duration=1.0)
+        times = np.linspace(0.0, 12.0, 601)  # 50 Hz samples over 12 seconds
+        previous = None
+
+        for t in times:
+            head, antennas, body_yaw = move.evaluate(float(t))
+            self.assertIsNotNone(head)
+            self.assertIsNotNone(antennas)
+            self.assertEqual(head.shape, (4, 4))
+            self.assertTrue(np.all(np.isfinite(head)))
+            self.assertTrue(np.all(np.isfinite(antennas)))
+            self.assertTrue(np.isfinite(body_yaw))
+            self.assertLessEqual(float(np.max(np.abs(head[:3, 3]))), 0.02)
+            self.assertLessEqual(
+                float(np.max(np.abs(antennas))), max(0.1, np.deg2rad(10.0)) + 1e-6
+            )
+            self.assertEqual(body_yaw, 0.0)
+
+            if previous is not None:
+                previous_head, previous_antennas = previous
+                self.assertLess(float(np.max(np.abs(head - previous_head))), 0.02)
+                self.assertLess(
+                    float(np.max(np.abs(antennas - previous_antennas))),
+                    np.deg2rad(1.0),
+                )
+            previous = (head, antennas)
 
 
 class ReachyServiceTests(unittest.TestCase):

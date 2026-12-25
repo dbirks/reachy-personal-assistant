@@ -99,7 +99,7 @@ class TestLoadProfiles(unittest.TestCase):
         rb = cfg.load_config(profile="robot", environ={})
         self.assertEqual(rb.robot.mode, "robot")
         self.assertEqual(rb.robot.audio_mode, "reachy")
-        self.assertEqual(rb.robot.media_backend, "default")
+        self.assertEqual(rb.robot.media_backend, "local")
         self.assertEqual(rb.transport, "reachy_local")
         self.assertEqual(rb.turn.detector, "euphon")
 
@@ -172,6 +172,18 @@ class TestEnvOverrides(unittest.TestCase):
         self.assertEqual(loaded.robot.port, 8123)
         self.assertTrue(loaded.debug.enable_whisker)
         self.assertEqual(loaded.debug.whisker_port, 9191)
+
+    def test_reachy_media_backend_override(self):
+        loaded = cfg.load_config(
+            profile="robot", environ={"REACHY_MEDIA_BACKEND": "default"}
+        )
+        self.assertEqual(loaded.robot.media_backend, "default")
+
+        # Empty values leave the robot profile's local backend untouched.
+        loaded = cfg.load_config(
+            profile="robot", environ={"REACHY_MEDIA_BACKEND": "   "}
+        )
+        self.assertEqual(loaded.robot.media_backend, "local")
 
     def test_enable_whisker_false_variants(self):
         for value in ("0", "false", "no", "off", "FALSE"):

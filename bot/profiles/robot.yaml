@@ -25,6 +25,6 @@ turn:
 robot:
   mode: robot
   audio_mode: reachy
-  media_backend: default
+  media_backend: local
 debug:
   enable_whisker: false

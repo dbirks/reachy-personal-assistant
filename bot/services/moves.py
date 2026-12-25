@@ -6,7 +6,7 @@ Design overview
 - Secondary moves (speech sway, face tracking) are additive offsets applied on top
   of the current primary pose.
 - There is a single control point to the robot: `ReachyMini.set_target`.
-- The control loop runs near 100 Hz and is phase-aligned via a monotonic clock.
+- The control loop runs near 50 Hz and is phase-aligned via a monotonic clock.
 - Idle behaviour starts an infinite `BreathingMove` after a short inactivity delay
   unless listening is active.
 
@@ -55,7 +55,7 @@ from reachy_mini.utils.interpolation import (
 logger = logging.getLogger(__name__)
 
 # Configuration constants
-CONTROL_LOOP_FREQUENCY_HZ = 100.0  # Hz - Target frequency for the movement control loop
+CONTROL_LOOP_FREQUENCY_HZ = 50.0  # Hz - Match the Reachy Mini servo control loop
 
 # Type definitions
 FullBodyPose = Tuple[NDArray[np.float32], Tuple[float, float], float]  # (head_pose_4x4, antennas, body_yaw)
@@ -86,44 +86,61 @@ class BreathingMove(Move):  # type: ignore
         self.neutral_head_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
         self.neutral_antennas = np.array([0.0, 0.0])
 
-        # Breathing parameters
-        self.breathing_z_amplitude = 0.005  # 5mm gentle breathing
-        self.breathing_frequency = 0.1  # Hz (6 breaths per minute)
-        self.antenna_sway_amplitude = np.deg2rad(15)  # 15 degrees
-        self.antenna_frequency = 0.5  # Hz (faster antenna sway)
+        # Gentle pitch-led breathing; the small Z component avoids fighting
+        # gravity and gear backlash on the Stewart-platform servos.
+        self.breathing_pitch_deg = 1.8
+        self.breathing_z_amplitude = 0.0012  # 1.2 mm
+        self.breathing_frequency = 0.12  # Hz (7.2 breaths per minute)
+        self.antenna_sway_amplitude = np.deg2rad(10)
+        self.antenna_frequency = 0.25  # Hz
 
     @property
     def duration(self) -> float:
         """Duration property required by official Move interface."""
         return float("inf")  # Continuous breathing (never ends naturally)
 
-    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
-        """Evaluate breathing move at time t."""
-        if t < self.interpolation_duration:
-            # Phase 1: Interpolate to neutral base position
-            interpolation_t = t / self.interpolation_duration
+    @staticmethod
+    def _breath_wave(phase: float) -> float:
+        """Return a zero-mean wave with zero value and velocity at phase zero.
 
-            # Interpolate head pose
+        ``sin(phase) * (1 - cos(phase))`` is a smooth sine-based breathing
+        cycle. Normalizing its peak keeps the configured amplitudes exact.
+        """
+        peak = 3.0 * np.sqrt(3.0) / 4.0
+        return float(np.sin(phase) * (1.0 - np.cos(phase)) / peak)
+
+    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+        """Evaluate breathing move at time t without phase-transition jumps."""
+        if self.interpolation_duration > 0 and t < self.interpolation_duration:
+            # Smoothstep gives zero velocity at both ends of the initial blend.
+            interpolation_t = float(np.clip(t / self.interpolation_duration, 0.0, 1.0))
+            interpolation_t = interpolation_t * interpolation_t * (3.0 - 2.0 * interpolation_t)
             head_pose = linear_pose_interpolation(
                 self.interpolation_start_pose, self.neutral_head_pose, interpolation_t,
             )
-
-            # Interpolate antennas
             antennas_interp = (
-                1 - interpolation_t
-            ) * self.interpolation_start_antennas + interpolation_t * self.neutral_antennas
+                (1.0 - interpolation_t) * self.interpolation_start_antennas
+                + interpolation_t * self.neutral_antennas
+            )
             antennas = antennas_interp.astype(np.float64)
-
         else:
-            # Phase 2: Breathing patterns from neutral base
-            breathing_time = t - self.interpolation_duration
+            breathing_time = max(0.0, t - self.interpolation_duration)
+            breath_phase = 2.0 * np.pi * self.breathing_frequency * breathing_time
+            breath = self._breath_wave(breath_phase)
+            head_pose = create_head_pose(
+                x=0,
+                y=0,
+                z=self.breathing_z_amplitude * breath,
+                roll=0,
+                pitch=self.breathing_pitch_deg * breath,
+                yaw=0,
+                degrees=True,
+                mm=False,
+            )
 
-            # Gentle z-axis breathing
-            z_offset = self.breathing_z_amplitude * np.sin(2 * np.pi * self.breathing_frequency * breathing_time)
-            head_pose = create_head_pose(x=0, y=0, z=z_offset, roll=0, pitch=0, yaw=0, degrees=True, mm=False)
-
-            # Antenna sway (opposite directions)
-            antenna_sway = self.antenna_sway_amplitude * np.sin(2 * np.pi * self.antenna_frequency * breathing_time)
+            # Opposite antenna sway uses the same zero-velocity start.
+            antenna_phase = 2.0 * np.pi * self.antenna_frequency * breathing_time
+            antenna_sway = self.antenna_sway_amplitude * self._breath_wave(antenna_phase)
             antennas = np.array([antenna_sway, -antenna_sway], dtype=np.float64)
 
         # Return in official Move interface format: (head_pose, antennas_array, body_yaw)
@@ -220,7 +237,7 @@ class LoopFrequencyStats:
 
 
 class MovementManager:
-    """Coordinate sequential moves, additive offsets, and robot output at 100 Hz.
+    """Coordinate sequential moves, additive offsets, and robot output at 50 Hz.
 
     Responsibilities:
     - Own a real-time loop that samples the current primary move (if any), fuses
@@ -233,7 +250,7 @@ class MovementManager:
     Timing:
     - All elapsed-time calculations rely on `time.monotonic()` through `self._now`
       to avoid wall-clock jumps.
-    - The loop attempts 100 Hz
+    - The loop attempts 50 Hz
 
     Concurrency:
     - External threads communicate via `_command_queue` messages.
@@ -713,7 +730,7 @@ class MovementManager:
             self.state.face_tracking_offsets = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
     def start(self) -> None:
-        """Start the worker thread that drives the 100 Hz control loop."""
+        """Start the worker thread that drives the 50 Hz control loop."""
         if self._thread is not None and self._thread.is_alive():
             logger.warning("Move worker already running; start() ignored")
             return
@@ -770,7 +787,7 @@ class MovementManager:
 
         Single set_target() call with pose fusion.
         """
-        logger.debug("Starting enhanced movement control loop (100Hz)")
+        logger.debug("Starting enhanced movement control loop (50Hz)")
 
         loop_count = 0
         prev_loop_start = self._now()

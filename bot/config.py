@@ -191,6 +191,8 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
         cfg.robot.mode = v  # type: ignore[assignment]
     if (v := _env_value(environ, "REACHY_AUDIO_MODE")) is not None:
         cfg.robot.audio_mode = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "REACHY_MEDIA_BACKEND")) is not None:
+        cfg.robot.media_backend = v
     if (v := _env_value(environ, "REACHY_HOST")) is not None:
         cfg.robot.host = v
     if (v := _env_value(environ, "REACHY_PORT")) is not None:
