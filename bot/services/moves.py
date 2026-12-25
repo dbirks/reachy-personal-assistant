@@ -27,6 +27,10 @@ Units and frames
 
 Safety
 - Listening freezes antennas, then blends them back on unfreeze.
+- Antennas always rest at the gravity-loaded +/-10 deg offset (Pollen Robotics
+  SDK `INIT_ANTENNAS_JOINT_POSITIONS`); the 0.0 rad XL-330 gearbox backlash
+  equilibrium is never crossed, and a command deadband suppresses micro-step
+  servo jitter.
 - Interpolations and blends are used to avoid jumps at all times.
 - `set_target` errors are rate-limited in logs.
 """
@@ -57,6 +61,16 @@ logger = logging.getLogger(__name__)
 # Configuration constants
 CONTROL_LOOP_FREQUENCY_HZ = 50.0  # Hz - Match the Reachy Mini servo control loop
 
+# Gravity-loaded antenna rest positions (rad), matching the Pollen Robotics SDK
+# `INIT_ANTENNAS_JOINT_POSITIONS` (PR #952). At exactly 0.0 rad the XL-330
+# gearboxes sit in an unstable backlash equilibrium and visibly quiver; a
+# +/-10 deg offset loads them in one direction instead.
+REST_ANTENNAS: Tuple[float, float] = (-0.1745, 0.1745)
+
+# Antenna command deadband (rad): deltas smaller than this are not re-sent to
+# the servos, suppressing micro-step target jitter / hunting.
+ANTENNA_DEADBAND_RAD: float = 0.008
+
 # Type definitions
 FullBodyPose = Tuple[NDArray[np.float32], Tuple[float, float], float]  # (head_pose_4x4, antennas, body_yaw)
 
@@ -82,17 +96,22 @@ class BreathingMove(Move):  # type: ignore
         self.interpolation_start_antennas = np.array(interpolation_start_antennas)
         self.interpolation_duration = interpolation_duration
 
-        # Neutral positions for breathing base
+        # Neutral positions for breathing base. Antennas rest at the
+        # gravity-loaded offset so the XL-330 backlash equilibrium at 0.0 rad
+        # is never used as a breathing centre.
         self.neutral_head_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
-        self.neutral_antennas = np.array([0.0, 0.0])
+        self.neutral_antennas = np.array(REST_ANTENNAS, dtype=np.float64)
 
         # Gentle pitch-led breathing; the small Z component avoids fighting
         # gravity and gear backlash on the Stewart-platform servos.
         self.breathing_pitch_deg = 1.8
         self.breathing_z_amplitude = 0.0012  # 1.2 mm
         self.breathing_frequency = 0.12  # Hz (7.2 breaths per minute)
-        self.antenna_sway_amplitude = np.deg2rad(10)
-        self.antenna_frequency = 0.25  # Hz
+        # Small +/-4 deg sway around REST_ANTENNAS at 0.2 Hz. Worst case is
+        # 0.1745 - 0.0698 = 0.1047 rad, so both servos stay strictly outside
+        # the [-0.08, +0.08] rad backlash zone around 0.0 rad.
+        self.antenna_sway_amplitude = np.deg2rad(4.0)
+        self.antenna_frequency = 0.2  # Hz
 
     @property
     def duration(self) -> float:
@@ -138,10 +157,19 @@ class BreathingMove(Move):  # type: ignore
                 mm=False,
             )
 
-            # Opposite antenna sway uses the same zero-velocity start.
+            # Opposite antenna sway uses the same zero-velocity start, centred
+            # on the gravity-loaded rest pose so neither XL-330 ever crosses the
+            # 0.0 rad backlash equilibrium (left stays <= -0.08 rad, right stays
+            # >= +0.08 rad).
             antenna_phase = 2.0 * np.pi * self.antenna_frequency * breathing_time
             antenna_sway = self.antenna_sway_amplitude * self._breath_wave(antenna_phase)
-            antennas = np.array([antenna_sway, -antenna_sway], dtype=np.float64)
+            antennas = np.array(
+                [
+                    self.neutral_antennas[0] + antenna_sway,
+                    self.neutral_antennas[1] - antenna_sway,
+                ],
+                dtype=np.float64,
+            )
 
         # Return in official Move interface format: (head_pose, antennas_array, body_yaw)
         return (head_pose, antennas, 0.0)
@@ -274,7 +302,7 @@ class MovementManager:
         self.state = MovementState()
         self.state.last_activity_time = self._now()
         neutral_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
-        self.state.last_primary_pose = (neutral_pose, (0.0, 0.0), 0.0)
+        self.state.last_primary_pose = (neutral_pose, REST_ANTENNAS, 0.0)
 
         # Move queue (primary moves)
         self.move_queue: deque[Move] = deque()
@@ -288,6 +316,9 @@ class MovementManager:
         self._thread: threading.Thread | None = None
         self._is_listening = False
         self._last_commanded_pose: FullBodyPose = clone_full_body_pose(self.state.last_primary_pose)
+        # Last antenna target sent to the servos (deadband tracker); prevents
+        # micro-deltas from making the XL-330 servos hunt.
+        self._last_sent_antennas: Tuple[float, float] | None = None
         self._listening_antennas: Tuple[float, float] = self._last_commanded_pose[1]
         self._antenna_unfreeze_blend = 1.0
         self._antenna_blend_duration = 0.4  # seconds to blend back after listening
@@ -555,7 +586,7 @@ class MovementManager:
             if head is None:
                 head = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
             if antennas is None:
-                antennas = np.array([0.0, 0.0])
+                antennas = np.array(REST_ANTENNAS, dtype=np.float64)
             if body_yaw is None:
                 body_yaw = 0.0
 
@@ -573,7 +604,7 @@ class MovementManager:
             primary_full_body_pose = clone_full_body_pose(self.state.last_primary_pose)
         else:
             neutral_head_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
-            primary_full_body_pose = (neutral_head_pose, (0.0, 0.0), 0.0)
+            primary_full_body_pose = (neutral_head_pose, REST_ANTENNAS, 0.0)
             self.state.last_primary_pose = clone_full_body_pose(primary_full_body_pose)
 
         return primary_full_body_pose
@@ -649,8 +680,28 @@ class MovementManager:
 
         return antennas_cmd
 
+    def _apply_antenna_deadband(self, antennas: Tuple[float, float]) -> Tuple[float, float]:
+        """Quantize antenna targets to suppress XL-330 servo micro-step hunting.
+
+        Each axis is only re-commanded once it has moved at least
+        ``ANTENNA_DEADBAND_RAD`` away from the last target sent to the servos;
+        smaller deltas are held so the gearboxes are not excited by jitter.
+        """
+        target = (float(antennas[0]), float(antennas[1]))
+        if self._last_sent_antennas is None:
+            self._last_sent_antennas = target
+            return target
+        last = self._last_sent_antennas
+        sent = tuple(
+            new if abs(new - old) >= ANTENNA_DEADBAND_RAD else old
+            for new, old in zip(target, last)
+        )
+        self._last_sent_antennas = sent
+        return sent
+
     def _issue_control_command(self, head: NDArray[np.float32], antennas: Tuple[float, float], body_yaw: float) -> None:
         """Send the fused pose to the robot with throttled error logging."""
+        antennas = self._apply_antenna_deadband(antennas)
         try:
             self.current_robot.set_target(head=head, antennas=antennas, body_yaw=body_yaw)
         except Exception as e:

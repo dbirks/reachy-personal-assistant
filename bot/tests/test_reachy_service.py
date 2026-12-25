@@ -17,7 +17,13 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection
 from reachy_mini.utils import create_head_pose
 
-from services.moves import BreathingMove, CONTROL_LOOP_FREQUENCY_HZ
+from services.moves import (
+    ANTENNA_DEADBAND_RAD,
+    BreathingMove,
+    CONTROL_LOOP_FREQUENCY_HZ,
+    MovementManager,
+    REST_ANTENNAS,
+)
 from services.processor import ReachyWobblerProcessor
 from services.reachy_service import ReachyService
 from services.reachy_transport import ReachyLocalTransport
@@ -175,7 +181,8 @@ class BreathingMoveTests(unittest.TestCase):
             self.assertTrue(np.isfinite(body_yaw))
             self.assertLessEqual(float(np.max(np.abs(head[:3, 3]))), 0.02)
             self.assertLessEqual(
-                float(np.max(np.abs(antennas))), max(0.1, np.deg2rad(10.0)) + 1e-6
+                float(np.max(np.abs(antennas))),
+                abs(REST_ANTENNAS[0]) + np.deg2rad(4.0) + 1e-6,
             )
             self.assertEqual(body_yaw, 0.0)
 
@@ -187,6 +194,55 @@ class BreathingMoveTests(unittest.TestCase):
                     np.deg2rad(1.0),
                 )
             previous = (head, antennas)
+
+    def test_rest_antennas_match_pollen_robotics_sdk(self):
+        # Pollen Robotics PR #952 / INIT_ANTENNAS_JOINT_POSITIONS: the
+        # gravity-loaded +/-10 deg rest that keeps XL-330s out of backlash.
+        self.assertEqual(REST_ANTENNAS, (-0.1745, 0.1745))
+
+    def test_breathing_antennas_stay_out_of_backlash_zone(self):
+        # A full 12 s breathing cycle (including the 1 s interpolation) must
+        # keep both XL-330 servos strictly outside the [-0.08, +0.08] rad
+        # backlash equilibrium around 0.0 rad: left < -0.08, right > +0.08.
+        move = BreathingMove(
+            create_head_pose(0, 0, 0, 0, 0, 0, degrees=True),
+            REST_ANTENNAS,
+            interpolation_duration=1.0,
+        )
+        for t in np.linspace(0.0, 12.0, 1201):  # 100 Hz samples over 12 seconds
+            _, antennas, _ = move.evaluate(float(t))
+            left, right = float(antennas[0]), float(antennas[1])
+            self.assertLess(left, -0.08)
+            self.assertGreater(right, 0.08)
+
+
+class MovementManagerTests(unittest.TestCase):
+    def test_neutral_pose_starts_at_rest_antennas(self):
+        manager = MovementManager(Mock())
+        head, antennas, body_yaw = manager.state.last_primary_pose
+        self.assertEqual(antennas, REST_ANTENNAS)
+        self.assertEqual(body_yaw, 0.0)
+        self.assertEqual(head.shape, (4, 4))
+
+    def test_antenna_deadband_suppresses_micro_deltas(self):
+        robot = Mock()
+        manager = MovementManager(robot)
+        head = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
+
+        manager._issue_control_command(head, REST_ANTENNAS, 0.0)
+        tiny_delta = (
+            REST_ANTENNAS[0] + ANTENNA_DEADBAND_RAD / 2,
+            REST_ANTENNAS[1] - ANTENNA_DEADBAND_RAD / 2,
+        )
+        manager._issue_control_command(head, tiny_delta, 0.0)
+        first_sent = tuple(robot.set_target.call_args_list[0].kwargs["antennas"])
+        second_sent = tuple(robot.set_target.call_args_list[1].kwargs["antennas"])
+        self.assertEqual(second_sent, first_sent)  # sub-deadband delta held
+
+        large_delta = (REST_ANTENNAS[0] + 2 * ANTENNA_DEADBAND_RAD, REST_ANTENNAS[1])
+        manager._issue_control_command(head, large_delta, 0.0)
+        third_sent = tuple(robot.set_target.call_args_list[2].kwargs["antennas"])
+        self.assertEqual(third_sent, large_delta)  # real move passes through
 
 
 class ReachyServiceTests(unittest.TestCase):
