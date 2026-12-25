@@ -8,3 +8,28 @@ wheels/
 
 # Virtual environments
 .venv
+bot/.venv/
+nat/.venv/
+.pytest_cache/
+*.pyc
+
+# Secrets / local environment
+.env
+.env.local
+.env.*.local
+
+# Audio / recordings (never commit raw audio)
+*.wav
+*.pcm
+*.mp3
+*.ogg
+*.flac
+probe_output/
+audition_samples/
+whisker_captures/
+
+# Caches & local models
+.cache/
+models/
+*.onnx
+*.gguf
