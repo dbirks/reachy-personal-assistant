@@ -119,6 +119,7 @@ class FactoryTests(unittest.TestCase):
             detector="euphon",
             vad_confidence=0.72,
             vad_start_secs=0.22,
+            vad_stop_secs=0.25,  # live Euphon calibration default
             vad_min_volume=0.45,
         )
         bundle = build_turn_bundle(cfg, euphon_cls=FakeEuphon)
@@ -128,7 +129,7 @@ class FactoryTests(unittest.TestCase):
             VADParams(
                 confidence=0.72,
                 start_secs=0.22,
-                stop_secs=0.2,
+                stop_secs=0.25,
                 min_volume=0.45,
             ),
         )
