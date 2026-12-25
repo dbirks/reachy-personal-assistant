@@ -1,0 +1,299 @@
+"""Typed configuration for the local-first Reachy assistant bot.
+
+Pydantic v2 models plus YAML profile loading with environment overrides.
+
+Security rules baked into this module:
+- No API keys, tokens, private hostnames, or personal paths ever live in
+  profile YAML files or log output.
+- Endpoints and keys are supplied via environment variables
+  (``OPENAI_BASE_URL``, ``OPENAI_API_KEY`` / ``LLMC_API_KEY``) or via
+  profiles that only contain generic placeholders (or ``null``).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal, Mapping
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+__all__ = [
+    "STTConfig",
+    "TTSConfig",
+    "LLMConfig",
+    "TurnConfig",
+    "RobotConfig",
+    "DebugConfig",
+    "BotConfig",
+    "load_config",
+    "list_profiles",
+    "resolve_api_key",
+    "resolve_base_url",
+]
+
+#: Directory holding the named YAML profiles (``bot/profiles/``).
+PROFILES_DIR = Path(__file__).resolve().parent / "profiles"
+
+#: Fallback OpenAI-compatible endpoint for local model servers.
+DEFAULT_BASE_URL = "http://localhost:8000/v1"
+
+#: Fallback when the caller does not pick a profile explicitly.
+DEFAULT_PROFILE = "mock"
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a warm, friendly voice assistant built into a small tabletop "
+    "robot. You speak aloud, so your replies must sound natural when heard: "
+    "short, conversational sentences in a plain spoken style. Never use "
+    "markdown, bullet lists, headings, code blocks, or emojis. Keep answers "
+    "to a few sentences unless the user asks for detail. If you are unsure "
+    "about something, say so honestly. Stay focused on the user's request "
+    "and avoid long tangents."
+)
+
+
+class _BaseConfig(BaseModel):
+    """Base for all config models: assignment re-validates (env overrides)."""
+
+    model_config = ConfigDict(validate_assignment=True)
+
+
+class STTConfig(_BaseConfig):
+    """Speech-to-text backend settings."""
+
+    provider: Literal["mock", "openai_http", "moonshine"] = "mock"
+    model: str = "nemotron-3-5-asr-0-6b"
+    base_url: str | None = None
+    api_key_env: str = "OPENAI_API_KEY"
+    sample_rate: int = 16000
+    trailing_silence_secs: float = 0.5
+
+
+class TTSConfig(_BaseConfig):
+    """Text-to-speech backend settings."""
+
+    provider: Literal["mock", "openai_http", "kokoro"] = "mock"
+    model: str = "phonon-31m"
+    voice: str | None = None
+    base_url: str | None = None
+    api_key_env: str = "OPENAI_API_KEY"
+    sample_rate: int = 24000
+    speed: float = 1.0
+
+
+class LLMConfig(_BaseConfig):
+    """Large-language-model backend settings."""
+
+    provider: Literal["mock", "openai"] = "mock"
+    model: str = "mistral-5-nano-95b-a7b"
+    base_url: str | None = None
+    api_key_env: str = "OPENAI_API_KEY"
+    temperature: float = 0.7
+    reasoning_effort: str | None = "low"
+    enable_thinking: bool | None = None
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
+
+
+class TurnConfig(_BaseConfig):
+    """End-of-turn / voice-activity detection settings."""
+
+    detector: Literal["silero", "smart_turn", "euphon", "duplexturn_nano"] = "silero"
+    vad_stop_secs: float = 0.2
+    vad_start_secs: float = 0.2
+    vad_confidence: float = 0.7
+    vad_min_volume: float = 0.6
+    euphon_variant: str = "int8"
+    euphon_eot_min_silence_ms: int | None = None
+    euphon_eot_threshold: float | None = None
+    euphon_reaction_rate: Literal["off", "low", "medium", "high"] = "low"
+    duplexturn_threshold: float = 0.35
+    duplexturn_model_path: str | None = None
+
+
+class RobotConfig(_BaseConfig):
+    """Reachy Mini hardware backend settings."""
+
+    mode: Literal["mock", "sim", "robot"] = "mock"
+    host: str = "127.0.0.1"
+    port: int = 8000
+    serial_port: str | None = None
+    audio_mode: Literal["browser", "reachy"] = "browser"
+    media_backend: str = "no_media"
+    camera_enabled: bool = False
+
+
+class DebugConfig(_BaseConfig):
+    """Whisker / telemetry debugging settings."""
+
+    enable_whisker: bool = False
+    whisker_host: str = "127.0.0.1"
+    whisker_port: int = 9090
+    telemetry_dir: str | None = None
+
+
+class BotConfig(_BaseConfig):
+    """Top-level bot configuration assembled from a profile + env."""
+
+    profile: str = "mock"
+    transport: Literal["webrtc", "reachy_local"] = "webrtc"
+    stt: STTConfig = Field(default_factory=STTConfig)
+    tts: TTSConfig = Field(default_factory=TTSConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    turn: TurnConfig = Field(default_factory=TurnConfig)
+    robot: RobotConfig = Field(default_factory=RobotConfig)
+    debug: DebugConfig = Field(default_factory=DebugConfig)
+
+
+_TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
+
+
+def _env_value(environ: Mapping[str, str], key: str) -> str | None:
+    """Return ``environ[key]`` if it is set and non-empty, else ``None``."""
+    value = environ.get(key)
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
+    """Apply env overrides in place when the variable is set and non-empty."""
+    base_url = _env_value(environ, "OPENAI_BASE_URL")
+    if base_url:
+        for section in (cfg.stt, cfg.tts, cfg.llm):
+            if section.base_url is None:
+                section.base_url = base_url
+
+    if (v := _env_value(environ, "BOT_STT_PROVIDER")) is not None:
+        cfg.stt.provider = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "BOT_STT_MODEL")) is not None:
+        cfg.stt.model = v
+    if (v := _env_value(environ, "BOT_TTS_PROVIDER")) is not None:
+        cfg.tts.provider = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "BOT_TTS_MODEL")) is not None:
+        cfg.tts.model = v
+    if (v := _env_value(environ, "BOT_TTS_VOICE")) is not None:
+        cfg.tts.voice = v
+    if (v := _env_value(environ, "BOT_LLM_PROVIDER")) is not None:
+        cfg.llm.provider = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "BOT_LLM_MODEL")) is not None:
+        cfg.llm.model = v
+    if (v := _env_value(environ, "BOT_LLM_REASONING_EFFORT")) is not None:
+        cfg.llm.reasoning_effort = v
+    if (v := _env_value(environ, "BOT_TURN_DETECTOR")) is not None:
+        cfg.turn.detector = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "BOT_TRANSPORT")) is not None:
+        cfg.transport = v  # type: ignore[assignment]
+
+    if (v := _env_value(environ, "REACHY_MODE")) is not None:
+        cfg.robot.mode = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "REACHY_AUDIO_MODE")) is not None:
+        cfg.robot.audio_mode = v  # type: ignore[assignment]
+    if (v := _env_value(environ, "REACHY_HOST")) is not None:
+        cfg.robot.host = v
+    if (v := _env_value(environ, "REACHY_PORT")) is not None:
+        cfg.robot.port = int(v)
+
+    if (v := _env_value(environ, "ENABLE_WHISKER")) is not None:
+        lowered = v.lower()
+        if lowered in _TRUTHY:
+            cfg.debug.enable_whisker = True
+        elif lowered in _FALSY:
+            cfg.debug.enable_whisker = False
+        else:
+            raise ValueError(
+                f"ENABLE_WHISKER must be a boolean-like value, got {v!r}"
+            )
+    if (v := _env_value(environ, "WHISKER_PORT")) is not None:
+        cfg.debug.whisker_port = int(v)
+
+
+def list_profiles(profiles_dir: Path | None = None) -> list[str]:
+    """Return the sorted names of available YAML profiles."""
+    directory = Path(profiles_dir) if profiles_dir else PROFILES_DIR
+    if not directory.is_dir():
+        return []
+    return sorted(p.stem for p in directory.glob("*.yaml"))
+
+
+def _normalize_profile_name(profile: str) -> str:
+    """Normalize ``local-fast`` to ``local_fast`` (hyphens -> underscores)."""
+    return profile.strip().strip("/").replace("-", "_")
+
+
+def load_config(
+    profile: str | None = None,
+    config_path: str | Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> BotConfig:
+    """Load a :class:`BotConfig` from a YAML profile plus env overrides.
+
+    Profile resolution order: explicit ``profile`` argument, then
+    ``environ['BOT_PROFILE']``, then ``"mock"``. If ``config_path`` is given
+    it wins over the profiles directory. Environment overrides are applied
+    only when the variable is set and non-empty.
+    """
+    env = os.environ if environ is None else environ
+
+    explicit_profile = profile is not None
+    if profile is None:
+        profile = _env_value(env, "BOT_PROFILE") or DEFAULT_PROFILE
+    profile = _normalize_profile_name(profile)
+
+    if config_path is not None:
+        path = Path(config_path)
+    else:
+        path = PROFILES_DIR / f"{profile}.yaml"
+
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Config profile {profile!r} not found: {path} "
+            f"(available: {', '.join(list_profiles()) or 'none'})"
+        )
+
+    with path.open("r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Profile {path} must contain a YAML mapping")
+
+    cfg = BotConfig.model_validate({"profile": profile, **data})
+    if explicit_profile:
+        # An explicitly requested profile label wins over the YAML's own.
+        cfg.profile = profile
+    _apply_env_overrides(cfg, env)
+    return cfg
+
+
+def resolve_api_key(
+    env_name: str = "OPENAI_API_KEY", environ: Mapping[str, str] | None = None
+) -> str:
+    """Resolve an API key from the environment without ever logging it.
+
+    Falls back to ``LLMC_API_KEY`` when ``env_name`` is ``OPENAI_API_KEY``
+    and the primary variable is unset or empty. Returns ``""`` if nothing is
+    found (callers decide how to handle the missing key).
+    """
+    env = os.environ if environ is None else environ
+    key = env.get(env_name) or ""
+    if not key and env_name == "OPENAI_API_KEY":
+        key = env.get("LLMC_API_KEY") or ""
+    return key
+
+
+def resolve_base_url(
+    service_base_url: str | None, environ: Mapping[str, str] | None = None
+) -> str:
+    """Resolve an OpenAI-compatible base URL.
+
+    Precedence: explicit ``service_base_url`` -> ``OPENAI_BASE_URL`` ->
+    ``http://localhost:8000/v1``.
+    """
+    env = os.environ if environ is None else environ
+    if service_base_url:
+        return service_base_url
+    base_url = env.get("OPENAI_BASE_URL")
+    if base_url:
+        return base_url
+    return DEFAULT_BASE_URL

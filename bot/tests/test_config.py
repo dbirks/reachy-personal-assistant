@@ -1,0 +1,322 @@
+"""Unit tests for bot/config.py — YAML profiles, env overrides, key resolution."""
+from __future__ import annotations
+
+import re
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import yaml
+from pydantic import ValidationError
+
+import config as cfg
+
+PROFILES_DIR = Path(cfg.PROFILES_DIR)
+ALL_PROFILE_NAMES = [
+    "mock",
+    "local_fast",
+    "euphon",
+    "smart_turn",
+    "duplexturn",
+    "robot",
+]
+
+
+class TestListProfiles(unittest.TestCase):
+    def test_list_profiles_finds_all_six(self):
+        names = cfg.list_profiles()
+        self.assertEqual(sorted(names), sorted(ALL_PROFILE_NAMES))
+
+    def test_list_profiles_missing_dir_returns_empty(self):
+        self.assertEqual(cfg.list_profiles(Path("/nonexistent/profiles")), [])
+
+
+class TestLoadProfiles(unittest.TestCase):
+    def test_every_profile_loads(self):
+        for name in ALL_PROFILE_NAMES:
+            with self.subTest(profile=name):
+                loaded = cfg.load_config(profile=name, environ={})
+                self.assertEqual(loaded.profile, name)
+                self.assertIsInstance(loaded, cfg.BotConfig)
+
+    def test_default_profile_is_mock(self):
+        loaded = cfg.load_config(environ={})
+        self.assertEqual(loaded.profile, "mock")
+        self.assertEqual(loaded.stt.provider, "mock")
+        self.assertEqual(loaded.tts.provider, "mock")
+        self.assertEqual(loaded.llm.provider, "mock")
+        self.assertEqual(loaded.turn.detector, "silero")
+        self.assertEqual(loaded.robot.mode, "mock")
+        self.assertEqual(loaded.transport, "webrtc")
+
+    def test_bot_profile_env_selects_profile(self):
+        loaded = cfg.load_config(environ={"BOT_PROFILE": "euphon"})
+        self.assertEqual(loaded.profile, "euphon")
+
+    def test_hyphen_normalization(self):
+        hyphen = cfg.load_config(profile="local-fast", environ={})
+        underscore = cfg.load_config(profile="local_fast", environ={})
+        self.assertEqual(hyphen, underscore)
+        self.assertEqual(hyphen.profile, "local_fast")
+
+    def test_missing_profile_raises(self):
+        with self.assertRaises(FileNotFoundError):
+            cfg.load_config(profile="does_not_exist", environ={})
+
+    def test_explicit_config_path_wins(self):
+        path = PROFILES_DIR / "mock.yaml"
+        loaded = cfg.load_config(profile="robot", config_path=path, environ={})
+        self.assertEqual(loaded.profile, "robot")  # profile label kept
+        self.assertEqual(loaded.stt.provider, "mock")  # mock.yaml content
+
+    def test_profile_specific_values(self):
+        lf = cfg.load_config(profile="local_fast", environ={})
+        self.assertEqual(lf.stt.provider, "openai_http")
+        self.assertEqual(lf.stt.model, "nemotron-3-5-asr-0-6b")
+        self.assertEqual(lf.tts.provider, "openai_http")
+        self.assertEqual(lf.tts.voice, "Harper")
+        self.assertEqual(lf.llm.provider, "openai")
+        self.assertEqual(lf.llm.model, "mistral-5-nano-95b-a7b")
+        self.assertEqual(lf.llm.reasoning_effort, "low")
+        self.assertEqual(lf.turn.detector, "euphon")
+
+        st = cfg.load_config(profile="smart_turn", environ={})
+        self.assertEqual(st.turn.detector, "smart_turn")
+        # Fair A/B: audio + LLM identical to euphon profile.
+        eup = cfg.load_config(profile="euphon", environ={})
+        self.assertEqual(st.stt, eup.stt)
+        self.assertEqual(st.tts, eup.tts)
+        self.assertEqual(st.llm, eup.llm)
+
+        dt = cfg.load_config(profile="duplexturn", environ={})
+        self.assertEqual(dt.turn.detector, "duplexturn_nano")
+        self.assertEqual(dt.stt, eup.stt)
+        self.assertEqual(dt.tts, eup.tts)
+        self.assertEqual(dt.llm, eup.llm)
+
+        rb = cfg.load_config(profile="robot", environ={})
+        self.assertEqual(rb.robot.mode, "robot")
+        self.assertEqual(rb.robot.audio_mode, "reachy")
+        self.assertEqual(rb.robot.media_backend, "default")
+        self.assertEqual(rb.transport, "reachy_local")
+        self.assertEqual(rb.turn.detector, "euphon")
+
+    def test_no_profile_hardcodes_base_url(self):
+        for name in ALL_PROFILE_NAMES:
+            loaded = cfg.load_config(profile=name, environ={})
+            self.assertIsNone(loaded.stt.base_url, name)
+            self.assertIsNone(loaded.tts.base_url, name)
+            self.assertIsNone(loaded.llm.base_url, name)
+
+
+class TestEnvOverrides(unittest.TestCase):
+    def test_openai_base_url_fills_nulls(self):
+        env = {"OPENAI_BASE_URL": "http://localhost:9999/v1"}
+        loaded = cfg.load_config(profile="mock", environ=env)
+        self.assertEqual(loaded.stt.base_url, "http://localhost:9999/v1")
+        self.assertEqual(loaded.tts.base_url, "http://localhost:9999/v1")
+        self.assertEqual(loaded.llm.base_url, "http://localhost:9999/v1")
+
+    def test_openai_base_url_does_not_override_explicit(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "explicit.yaml"
+            path.write_text(
+                yaml.safe_dump({"stt": {"base_url": "http://explicit.example/v1"}})
+            )
+            env = {"OPENAI_BASE_URL": "http://env.example/v1"}
+            loaded = cfg.load_config(config_path=path, environ=env)
+            self.assertEqual(loaded.stt.base_url, "http://explicit.example/v1")
+
+    def test_provider_model_voice_overrides(self):
+        env = {
+            "BOT_STT_PROVIDER": "moonshine",
+            "BOT_STT_MODEL": "tiny-en",
+            "BOT_TTS_PROVIDER": "kokoro",
+            "BOT_TTS_MODEL": "kokoro-model",
+            "BOT_TTS_VOICE": "af_heart",
+            "BOT_LLM_PROVIDER": "openai",
+            "BOT_LLM_MODEL": "some-model",
+            "BOT_LLM_REASONING_EFFORT": "high",
+            "BOT_TURN_DETECTOR": "smart_turn",
+            "BOT_TRANSPORT": "reachy_local",
+        }
+        loaded = cfg.load_config(profile="mock", environ=env)
+        self.assertEqual(loaded.stt.provider, "moonshine")
+        self.assertEqual(loaded.stt.model, "tiny-en")
+        self.assertEqual(loaded.tts.provider, "kokoro")
+        self.assertEqual(loaded.tts.model, "kokoro-model")
+        self.assertEqual(loaded.tts.voice, "af_heart")
+        self.assertEqual(loaded.llm.provider, "openai")
+        self.assertEqual(loaded.llm.model, "some-model")
+        self.assertEqual(loaded.llm.reasoning_effort, "high")
+        self.assertEqual(loaded.turn.detector, "smart_turn")
+        self.assertEqual(loaded.transport, "reachy_local")
+
+    def test_reachy_and_whisker_overrides(self):
+        env = {
+            "REACHY_MODE": "robot",
+            "REACHY_AUDIO_MODE": "reachy",
+            "REACHY_HOST": "192.0.2.44",
+            "REACHY_PORT": "8123",
+            "ENABLE_WHISKER": "1",
+            "WHISKER_PORT": "9191",
+        }
+        loaded = cfg.load_config(profile="mock", environ=env)
+        self.assertEqual(loaded.robot.mode, "robot")
+        self.assertEqual(loaded.robot.audio_mode, "reachy")
+        self.assertEqual(loaded.robot.host, "192.0.2.44")
+        self.assertEqual(loaded.robot.port, 8123)
+        self.assertTrue(loaded.debug.enable_whisker)
+        self.assertEqual(loaded.debug.whisker_port, 9191)
+
+    def test_enable_whisker_false_variants(self):
+        for value in ("0", "false", "no", "off", "FALSE"):
+            loaded = cfg.load_config(profile="mock", environ={"ENABLE_WHISKER": value})
+            self.assertFalse(loaded.debug.enable_whisker, value)
+
+    def test_enable_whisker_invalid_raises(self):
+        with self.assertRaises(ValueError):
+            cfg.load_config(profile="mock", environ={"ENABLE_WHISKER": "maybe"})
+
+    def test_empty_env_values_are_ignored(self):
+        env = {
+            "BOT_STT_MODEL": "",
+            "BOT_TTS_VOICE": "   ",
+            "REACHY_PORT": "",
+            "OPENAI_BASE_URL": "",
+        }
+        loaded = cfg.load_config(profile="mock", environ=env)
+        self.assertEqual(loaded.stt.model, "nemotron-3-5-asr-0-6b")
+        self.assertIsNone(loaded.tts.voice)
+        self.assertEqual(loaded.robot.port, 8000)
+        self.assertIsNone(loaded.stt.base_url)
+
+
+class TestResolveApiKey(unittest.TestCase):
+    def test_primary_key_wins(self):
+        env = {"OPENAI_API_KEY": "primary", "LLMC_API_KEY": "fallback"}
+        self.assertEqual(cfg.resolve_api_key(environ=env), "primary")
+
+    def test_fallback_to_llmc_api_key(self):
+        env = {"LLMC_API_KEY": "fallback"}
+        self.assertEqual(cfg.resolve_api_key(environ=env), "fallback")
+
+    def test_empty_primary_falls_back(self):
+        env = {"OPENAI_API_KEY": "", "LLMC_API_KEY": "fallback"}
+        self.assertEqual(cfg.resolve_api_key(environ=env), "fallback")
+
+    def test_no_fallback_for_other_env_names(self):
+        env = {"MY_KEY": "x", "LLMC_API_KEY": "fallback"}
+        self.assertEqual(cfg.resolve_api_key(env_name="MY_KEY", environ=env), "x")
+        env2 = {"LLMC_API_KEY": "fallback"}
+        self.assertEqual(cfg.resolve_api_key(env_name="MY_KEY", environ=env2), "")
+
+    def test_missing_keys_return_empty_string(self):
+        self.assertEqual(cfg.resolve_api_key(environ={}), "")
+
+    def test_key_never_logged(self):
+        import io
+        from contextlib import redirect_stdout
+
+        env = {"OPENAI_API_KEY": "secret-value-123"}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cfg.resolve_api_key(environ=env)
+        self.assertNotIn("secret-value-123", buf.getvalue())
+
+
+class TestResolveBaseUrl(unittest.TestCase):
+    def test_explicit_wins(self):
+        env = {"OPENAI_BASE_URL": "http://env.example/v1"}
+        self.assertEqual(
+            cfg.resolve_base_url("http://explicit/v1", environ=env),
+            "http://explicit/v1",
+        )
+
+    def test_env_used_when_service_none(self):
+        env = {"OPENAI_BASE_URL": "http://env.example/v1"}
+        self.assertEqual(cfg.resolve_base_url(None, environ=env), "http://env.example/v1")
+
+    def test_default_when_everything_missing(self):
+        self.assertEqual(cfg.resolve_base_url(None, environ={}), "http://localhost:8000/v1")
+
+
+class TestValidationErrors(unittest.TestCase):
+    def test_invalid_stt_provider_raises(self):
+        with self.assertRaises(ValidationError):
+            cfg.STTConfig(provider="whisper_cloud")  # type: ignore[call-arg]
+
+    def test_invalid_tts_provider_raises(self):
+        with self.assertRaises(ValidationError):
+            cfg.TTSConfig(provider="elevenlabs")  # type: ignore[call-arg]
+
+    def test_invalid_llm_provider_raises(self):
+        with self.assertRaises(ValidationError):
+            cfg.LLMConfig(provider="anthropic")  # type: ignore[call-arg]
+
+    def test_invalid_turn_detector_raises(self):
+        with self.assertRaises(ValidationError):
+            cfg.TurnConfig(detector="magic")  # type: ignore[call-arg]
+
+    def test_invalid_robot_mode_raises(self):
+        with self.assertRaises(ValidationError):
+            cfg.RobotConfig(mode="real")  # type: ignore[call-arg]
+
+    def test_invalid_transport_raises(self):
+        with self.assertRaises(ValidationError):
+            cfg.BotConfig(transport="carrier_pigeon")  # type: ignore[call-arg]
+
+    def test_bad_yaml_via_env_override_raises(self):
+        with self.assertRaises(ValidationError):
+            cfg.load_config(
+                profile="mock", environ={"BOT_TURN_DETECTOR": "crystal_ball"}
+            )
+
+
+class TestProfileHygiene(unittest.TestCase):
+    """No secrets, private hostnames, or personal paths in committed YAML."""
+
+    # Generic hygiene checks only: this test file is committed to a public repo,
+    # so it must not itself contain personal names, org names, or private hosts.
+    FORBIDDEN_PATTERNS = [
+        re.compile(r"/home/"),
+        re.compile(r"/Users/"),
+        re.compile(r"\.ts\.net", re.I),
+        re.compile(r"\b(?:10|192\.168)\.\d+\.\d+\.\d+\b"),  # RFC1918 private IPs
+        re.compile(r"sk-[A-Za-z0-9]"),
+        re.compile(r"bearer\s+[A-Za-z0-9]", re.I),
+        re.compile(r"https?://(?!localhost|127\.0\.0\.1)([^/\s]+)\.", re.I),
+    ]
+
+    def test_yaml_files_have_no_private_content(self):
+        yaml_files = sorted(PROFILES_DIR.glob("*.yaml"))
+        self.assertTrue(yaml_files, "profiles directory is empty")
+        for path in yaml_files:
+            text = path.read_text(encoding="utf-8")
+            for pattern in self.FORBIDDEN_PATTERNS:
+                self.assertIsNone(
+                    pattern.search(text),
+                    f"{path.name}: forbidden pattern {pattern.pattern!r}",
+                )
+
+    def test_yaml_base_urls_are_null(self):
+        for path in sorted(PROFILES_DIR.glob("*.yaml")):
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for section in ("stt", "tts", "llm"):
+                self.assertIsNone(
+                    data.get(section, {}).get("base_url"),
+                    f"{path.name}: {section}.base_url must be null",
+                )
+
+    def test_config_module_has_no_private_defaults(self):
+        source = (Path(cfg.__file__)).read_text(encoding="utf-8")
+        for pattern in self.FORBIDDEN_PATTERNS:
+            self.assertIsNone(pattern.search(source), f"config.py: {pattern.pattern!r}")
+
+
+if __name__ == "__main__":
+    unittest.main()

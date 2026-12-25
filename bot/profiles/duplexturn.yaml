@@ -1,0 +1,28 @@
+# Fair A/B counterpart of euphon.yaml: identical audio/LLM, DuplexTurn Nano.
+profile: duplexturn
+transport: webrtc
+stt:
+  provider: openai_http
+  model: nemotron-3-5-asr-0-6b
+  base_url: null
+  sample_rate: 16000
+tts:
+  provider: openai_http
+  model: phonon-31m
+  voice: Harper
+  base_url: null
+  sample_rate: 24000
+llm:
+  provider: openai
+  model: mistral-5-nano-95b-a7b
+  base_url: null
+  reasoning_effort: low
+turn:
+  detector: duplexturn_nano
+  duplexturn_threshold: 0.35
+robot:
+  mode: mock
+  audio_mode: browser
+  media_backend: no_media
+debug:
+  enable_whisker: false

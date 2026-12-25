@@ -1,0 +1,30 @@
+# Fast local speech stack (OpenAI-compatible endpoints via env vars).
+# Turn detection: Euphon VAD-R. Robot stays mocked for laptop dev.
+profile: local_fast
+transport: webrtc
+stt:
+  provider: openai_http
+  model: nemotron-3-5-asr-0-6b
+  base_url: null
+  sample_rate: 16000
+tts:
+  provider: openai_http
+  model: phonon-31m
+  voice: Harper
+  base_url: null
+  sample_rate: 24000
+llm:
+  provider: openai
+  model: mistral-5-nano-95b-a7b
+  base_url: null
+  reasoning_effort: low
+turn:
+  detector: euphon
+  euphon_variant: int8
+  euphon_reaction_rate: low
+robot:
+  mode: mock
+  audio_mode: browser
+  media_backend: no_media
+debug:
+  enable_whisker: false

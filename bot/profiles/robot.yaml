@@ -1,0 +1,30 @@
+# Full Reachy Mini hardware profile: same fast speech stack as local_fast,
+# real robot audio/motion, reachy_local transport. Keep motions bounded.
+profile: robot
+transport: reachy_local
+stt:
+  provider: openai_http
+  model: nemotron-3-5-asr-0-6b
+  base_url: null
+  sample_rate: 16000
+tts:
+  provider: openai_http
+  model: phonon-31m
+  voice: Harper
+  base_url: null
+  sample_rate: 24000
+llm:
+  provider: openai
+  model: mistral-5-nano-95b-a7b
+  base_url: null
+  reasoning_effort: low
+turn:
+  detector: euphon
+  euphon_variant: int8
+  euphon_reaction_rate: low
+robot:
+  mode: robot
+  audio_mode: reachy
+  media_backend: default
+debug:
+  enable_whisker: false

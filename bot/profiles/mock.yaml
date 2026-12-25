@@ -1,0 +1,25 @@
+# Fully local mock profile — no network, no hardware, no keys.
+# base_url stays null; set OPENAI_BASE_URL (and OPENAI_API_KEY / LLMC_API_KEY)
+# via environment when switching to a real backend.
+profile: mock
+transport: webrtc
+stt:
+  provider: mock
+  model: nemotron-3-5-asr-0-6b
+  base_url: null
+tts:
+  provider: mock
+  model: phonon-31m
+  base_url: null
+llm:
+  provider: mock
+  model: mistral-5-nano-95b-a7b
+  base_url: null
+turn:
+  detector: silero
+robot:
+  mode: mock
+  audio_mode: browser
+  media_backend: no_media
+debug:
+  enable_whisker: false
