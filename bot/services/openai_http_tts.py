@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     TTSStartedFrame,
     TTSStoppedFrame,
 )
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,10 @@ class OpenAIHttpTTSService(TTSService):
         self._http_client = (
             http_client if http_client is not None else httpx.AsyncClient(timeout=timeout_s)
         )
+        if kwargs.get("settings") is None:
+            kwargs["settings"] = TTSSettings(
+                model=model, voice=voice or "default", language=None
+            )
         super().__init__(sample_rate=sample_rate, **kwargs)
         self._sample_rate = sample_rate
 

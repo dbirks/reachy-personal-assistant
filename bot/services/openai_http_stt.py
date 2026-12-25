@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from pipecat.frames.frames import ErrorFrame, Frame, TranscriptionFrame
+from pipecat.services.settings import STTSettings
 from pipecat.services.stt_service import SegmentedSTTService
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,9 @@ class OpenAIHttpSTTService(SegmentedSTTService):
         self._http_client = (
             http_client if http_client is not None else httpx.AsyncClient(timeout=timeout_s)
         )
+        if kwargs.get("settings") is None:
+            kwargs["settings"] = STTSettings(model=model, language=None)
+        kwargs.setdefault("ttfs_p99_latency", 0.8)
         super().__init__(
             sample_rate=sample_rate,
             trailing_silence_secs=trailing_silence_secs,

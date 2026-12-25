@@ -122,6 +122,23 @@ class OpenAIHttpSTTTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(frames[0], ErrorFrame)
         self.assertNotIn("test-secret-key", frames[0].error)
 
+    async def test_settings_are_complete(self):
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200))
+        )
+        self.addAsyncCleanup(client.aclose)
+        service = OpenAIHttpSTTService(
+            base_url="http://localhost:8000/v1",
+            api_key="",
+            model="test-asr",
+            http_client=client,
+        )
+        settings = service.settings
+        self.assertEqual(set(settings.given_fields()), {"model", "language"})
+        self.assertEqual(settings.model, "test-asr")
+        self.assertIsNone(settings.language)
+        settings.validate_complete()
+
     def test_wav_helper(self):
         data = pcm16_to_wav_bytes(b"\x01\x00", 8000, 2)
         with wave.open(io.BytesIO(data), "rb") as wav:
@@ -179,6 +196,27 @@ class OpenAIHttpTTSTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payloads[0]["voice"], "test-voice")
         self.assertEqual(payloads[0]["speed"], 1.25)
         self.assertNotIn("authorization", headers[0])
+
+    async def test_settings_are_complete(self):
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200))
+        )
+        self.addAsyncCleanup(client.aclose)
+        service = OpenAIHttpTTSService(
+            base_url="http://localhost:8000/v1",
+            api_key="",
+            model="test-tts",
+            voice="test-voice",
+            http_client=client,
+        )
+        settings = service.settings
+        self.assertEqual(
+            set(settings.given_fields()), {"model", "voice", "language"}
+        )
+        self.assertEqual(settings.model, "test-tts")
+        self.assertEqual(settings.voice, "test-voice")
+        self.assertIsNone(settings.language)
+        settings.validate_complete()
 
     async def test_cancellation_closes_stream(self):
         stream = BlockingStream()

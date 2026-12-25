@@ -12,11 +12,9 @@ import importlib
 import inspect
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping
 
-from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -28,10 +26,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.processors.frameworks.rtvi import RTVIObserver, RTVIProcessor
 from pipecat.transports.base_transport import BaseTransport
-from pipecat.turns.user_turn_strategies import (
-    TurnAnalyzerUserTurnStopStrategy,
-    UserTurnStrategies,
-)
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.workers.runner import WorkerRunner
 
@@ -52,6 +46,13 @@ DuplexTurnNanoTurnAnalyzer = None
 WhiskerServer = None
 resolve_api_key = None
 resolve_base_url = None
+build_turn_bundle = None
+TurnTelemetryProcessor = None
+BackchannelReactionProcessor = None
+BackgroundJobManager = None
+make_openai_backend_runner = None
+register_async_tools = None
+NaturalPauseResultInjector = None
 
 
 @dataclass
@@ -67,6 +68,9 @@ class BuiltPipeline:
     reachy_service: Any | None
     euphon: Any | None
     config: Any
+    telemetry: Any | None = None
+    backchannel: Any | None = None
+    job_manager: Any | None = None
 
 
 def _load(name: str, *module_names: str) -> Any:
@@ -88,15 +92,6 @@ def _load(name: str, *module_names: str) -> Any:
 
 def _project_modules(module: str) -> tuple[str, ...]:
     return (f"services.{module}", f"bot.services.{module}")
-
-
-def _vad_params(config: Any) -> VADParams:
-    return VADParams(
-        confidence=getattr(config, "vad_confidence", 0.7),
-        start_secs=getattr(config, "vad_start_secs", 0.2),
-        stop_secs=getattr(config, "vad_stop_secs", 0.2),
-        min_volume=getattr(config, "vad_min_volume", 0.6),
-    )
 
 
 def _settings(cls: Any, **values: Any) -> Any:
@@ -165,54 +160,19 @@ def build_llm(config: Any, *, api_key: str, base_url: str) -> Any:
     raise ValueError(f"Unsupported LLM provider: {config.provider}")
 
 
-def _turn_stop_strategy(analyzer: Any) -> UserTurnStrategies:
-    return UserTurnStrategies(
-        stop=[TurnAnalyzerUserTurnStopStrategy(turn_analyzer=analyzer)]
-    )
+def build_turn_components(turn_config: Any, *, return_bundle: bool = False) -> Any:
+    """Build turn components through the shared Wave 2 turn factory.
 
-
-def _build_euphon(config: Any) -> Any:
-    cls = _load("EuphonVADR", "pipecat_euphon_vad_r")
-    options: dict[str, Any] = {}
-    for config_name, option_name in (
-        ("euphon_eot_min_silence_ms", "eot_min_silence_ms"),
-        ("euphon_eot_threshold", "eot_threshold"),
-        ("euphon_reaction_rate", "reaction_rate"),
-    ):
-        value = getattr(config, config_name, None)
-        if value is not None:
-            options[option_name] = value
-    # Backchannel reactions are optional; reaction_rate itself is a listener
-    # option and does not require the optional reaction model.
-    return cls(variant=config.euphon_variant, options=options, reactions=False)
-
-
-def build_turn_components(turn_config: Any) -> tuple[Any, Any, Any | None]:
-    """Return VAD, user-turn strategies, and the optional Euphon engine."""
-    detector = turn_config.detector
-    if detector == "euphon":
-        euphon = _build_euphon(turn_config)
-        return euphon.vad_analyzer(), euphon.user_turn_strategies(), euphon
-
-    vad = SileroVADAnalyzer(params=_vad_params(turn_config))
-    if detector == "silero":
-        return vad, None, None
-    if detector == "smart_turn":
-        analyzer = LocalSmartTurnAnalyzerV3()
-        return vad, _turn_stop_strategy(analyzer), None
-    if detector == "duplexturn_nano":
-        cls = _load(
-            "DuplexTurnNanoTurnAnalyzer", "duplexturn.plugins.pipecat_nano"
-        )
-        analyzer = cls(
-            model_path=(
-                turn_config.duplexturn_model_path
-                or "weights/duplexturn-nano/onnx"
-            ),
-            threshold=turn_config.duplexturn_threshold,
-        )
-        return vad, _turn_stop_strategy(analyzer), None
-    raise ValueError(f"Unsupported turn detector: {detector}")
+    The three-item return remains available for callers of the old helper;
+    the pipeline requests the complete bundle so DuplexTurn post-processors
+    and interruption ownership are preserved.
+    """
+    bundle = _load(
+        "build_turn_bundle", "turn.factory", "bot.turn.factory"
+    )(turn_config)
+    if return_bundle:
+        return bundle
+    return bundle.vad_analyzer, bundle.user_turn_strategies, bundle.euphon
 
 
 def _config_resolver(name: str) -> Any:
@@ -282,6 +242,8 @@ def build_pipeline(
     llm: Any = None,
     tts: Any = None,
     reachy_service: Any = None,
+    enable_async_tools: bool = False,
+    job_manager: Any = None,
 ) -> BuiltPipeline:
     """Construct a Pipecat 1.19 worker pipeline from a bot configuration."""
     env = os.environ if environ is None else environ
@@ -313,7 +275,23 @@ def build_pipeline(
     if reachy_service is None:
         reachy_service = _make_reachy_service(config)
 
-    vad, turn_strategies, euphon = build_turn_components(config.turn)
+    turn_result = build_turn_components(config.turn, return_bundle=True)
+    if hasattr(turn_result, "vad_analyzer"):
+        vad = turn_result.vad_analyzer
+        turn_strategies = turn_result.user_turn_strategies
+        euphon = turn_result.euphon
+        post_output_processors = list(
+            getattr(turn_result, "post_output_processors", []) or []
+        )
+    else:
+        # Compatibility with callers/tests that inject the legacy 3-tuple.
+        vad, turn_strategies, euphon = turn_result
+        post_output_processors = (
+            [euphon.agent_audio()]
+            if euphon is not None and hasattr(euphon, "agent_audio")
+            else []
+        )
+
     context = LLMContext(
         [{"role": "system", "content": config.llm.system_prompt}]
     )
@@ -326,10 +304,55 @@ def build_pipeline(
         assistant_params=LLMAssistantAggregatorParams(),
     )
 
+    telemetry_cls = _load(
+        "TurnTelemetryProcessor",
+        "telemetry.turn_metrics",
+        "bot.telemetry.turn_metrics",
+    )
+    telemetry = telemetry_cls()
+    collector = getattr(telemetry, "collector", None)
+    if collector is not None:
+        collector.profile = getattr(config.turn, "detector", "default")
+
+    async_tools_active = (
+        (enable_async_tools or job_manager is not None)
+        and config.llm.provider == "openai"
+    )
+    if async_tools_active and job_manager is None:
+        if resolve_key is None or resolve_url is None:
+            resolve_key = _config_resolver("resolve_api_key")
+            resolve_url = _config_resolver("resolve_base_url")
+        backend_runner = _load(
+            "make_openai_backend_runner",
+            "tools.job_manager",
+            "bot.tools.job_manager",
+        )(
+            base_url=resolve_url(getattr(config.llm, "base_url", None), env),
+            api_key=resolve_key(
+                getattr(config.llm, "api_key_env", "OPENAI_API_KEY"), env
+            ),
+            model=config.llm.model,
+        )
+        job_manager = _load(
+            "BackgroundJobManager", "tools.job_manager", "bot.tools.job_manager"
+        )(runner=backend_runner)
+
+    result_injector = None
+    if async_tools_active:
+        _load(
+            "register_async_tools", "tools.async_tools", "bot.tools.async_tools"
+        )(llm, job_manager)
+        result_injector = _load(
+            "NaturalPauseResultInjector",
+            "tools.async_tools",
+            "bot.tools.async_tools",
+        )(job_manager, context=context)
+
     rtvi = RTVIProcessor() if _rtvi_enabled(config, transport) else None
     processors: list[Any] = [transport.input()]
     if rtvi is not None:
         processors.append(rtvi)
+    processors.append(telemetry)
     processors.extend([stt, context_aggregator.user(), llm])
     if config.llm.provider != "mock":
         sanitizer_cls = _load(
@@ -337,10 +360,26 @@ def build_pipeline(
         )
         processors.append(sanitizer_cls())
     processors.extend([tts, transport.output()])
-    if euphon is not None:
-        processors.append(euphon.agent_audio())
+    processors.extend(post_output_processors)
+
+    backchannel = None
+    if euphon is not None and reachy_service is not None:
+        backchannel_cls = _load(
+            "BackchannelReactionProcessor",
+            "turn.backchannel",
+            "bot.turn.backchannel",
+        )
+        backchannel = backchannel_cls(
+            on_nod=getattr(reachy_service, "trigger_backchannel_nod", None),
+            reaction_rate=getattr(config.turn, "euphon_reaction_rate", "low"),
+        )
+        processors.append(backchannel)
+
     wobbler = _make_wobbler(reachy_service)
-    processors.extend([wobbler, context_aggregator.assistant()])
+    processors.append(wobbler)
+    if result_injector is not None:
+        processors.append(result_injector)
+    processors.append(context_aggregator.assistant())
 
     pipeline = Pipeline(processors)
     observers = [TranscriptionLogObserver()]
@@ -385,17 +424,43 @@ def build_pipeline(
         reachy_service=reachy_service,
         euphon=euphon,
         config=config,
+        telemetry=telemetry,
+        backchannel=backchannel,
+        job_manager=job_manager if async_tools_active else None,
     )
     # Keep convenient handles for entrypoints without expanding the public
     # dataclass contract.
     built.context_aggregator = context_aggregator
     built.transport = transport
     built.wobbler = wobbler
+    built.telemetry_collector = collector
+    built.result_injector = result_injector
     return built
 
 
+def _export_telemetry(built: BuiltPipeline) -> None:
+    """Export sanitized turn metrics when a debug directory is configured."""
+    telemetry = getattr(built, "telemetry", None)
+    collector = getattr(telemetry, "collector", telemetry)
+    if not hasattr(collector, "export_json"):
+        return
+    debug = getattr(getattr(built, "config", None), "debug", None)
+    directory = getattr(debug, "telemetry_dir", None)
+    if not directory or collector is None:
+        return
+    path = Path(directory) / "turn_metrics.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    collector.export_json(path)
+
+
 async def run_built_pipeline(built: BuiltPipeline) -> None:
-    """Run a built pipeline, including the optional Whisker worker."""
-    if built.whisker_server is not None:
-        await built.runner.add_workers(built.whisker_server)
-    await built.runner.run(built.worker)
+    """Register all workers, run them, and flush optional telemetry."""
+    workers = [built.worker]
+    whisker_server = getattr(built, "whisker_server", None)
+    if whisker_server is not None:
+        workers.append(whisker_server)
+    try:
+        await built.runner.add_workers(*workers)
+        await built.runner.run()
+    finally:
+        _export_telemetry(built)

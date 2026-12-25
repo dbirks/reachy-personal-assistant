@@ -8,12 +8,15 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
+
+from telemetry.turn_metrics import TurnTelemetryProcessor
+from turn.backchannel import BackchannelReactionProcessor
 
 import main
 import pipeline_factory as factory
@@ -54,6 +57,9 @@ class FakeReachyService:
 
     def set_listening_pose(self, listening=True):
         pass
+
+    def trigger_backchannel_nod(self):
+        return True
 
 
 class FakeWobbler(MarkerProcessor):
@@ -108,17 +114,23 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
 
     def build(
         self, *, config=None, euphon=None, whisker_cls=None, worker_cls=None,
-        rtvi_enabled=None,
+        rtvi_enabled=None, enable_async_tools=False, job_manager=None,
+        turn_bundle=None,
     ):
         config = config or self.config
-        patches = [
-            patch.object(factory, "ReachyWobblerProcessor", FakeWobbler),
-            patch.object(
-                factory,
-                "build_turn_components",
-                return_value=(self.vad, self.strategies, euphon),
-            ),
-        ]
+        patches = [patch.object(factory, "ReachyWobblerProcessor", FakeWobbler)]
+        if turn_bundle is None:
+            patches.append(
+                patch.object(
+                    factory,
+                    "build_turn_components",
+                    return_value=(self.vad, self.strategies, euphon),
+                )
+            )
+        else:
+            patches.append(
+                patch.object(factory, "build_turn_bundle", return_value=turn_bundle)
+            )
         if whisker_cls is not None:
             patches.append(patch.object(factory, "WhiskerServer", whisker_cls))
         if worker_cls is not None:
@@ -138,6 +150,8 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             tts=self.tts,
             reachy_service=self.reachy,
             environ={},
+            enable_async_tools=enable_async_tools,
+            job_manager=job_manager,
         )
 
     @staticmethod
@@ -147,6 +161,7 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mock_processor_order_and_user_vad(self):
         built = self.build()
+        self.assertIsInstance(built.telemetry, TurnTelemetryProcessor)
         processors = self.processor_sequence(built)
         user = built.context_aggregator.user()
         assistant = built.context_aggregator.assistant()
@@ -154,6 +169,7 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             processors,
             [
                 self.transport.input_processor,
+                built.telemetry,
                 self.stt,
                 user,
                 self.llm,
@@ -167,14 +183,51 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(user._params.user_turn_strategies, self.strategies)
         self.assertFalse(hasattr(self.transport.params, "vad_analyzer"))
 
+    async def test_turn_bundle_post_output_processors_are_preserved(self):
+        post_output = MarkerProcessor("duplex")
+        bundle = SimpleNamespace(
+            vad_analyzer=self.vad,
+            user_turn_strategies=self.strategies,
+            euphon=None,
+            post_output_processors=[post_output],
+        )
+        built = self.build(turn_bundle=bundle)
+        self.assertIn(post_output, self.processor_sequence(built))
+
     async def test_euphon_audio_is_immediately_after_output(self):
         euphon = FakeEuphon()
         built = self.build(euphon=euphon)
         processors = self.processor_sequence(built)
         output_index = processors.index(self.transport.output_processor)
         self.assertIs(processors[output_index + 1], euphon.audio_processor)
-        self.assertIs(processors[output_index + 2], built.wobbler)
+        self.assertIs(processors[output_index + 2], built.backchannel)
+        self.assertIs(processors[output_index + 3], built.wobbler)
         self.assertIs(built.euphon, euphon)
+        self.assertIsInstance(built.backchannel, BackchannelReactionProcessor)
+        self.assertEqual(built.backchannel.on_nod, self.reachy.trigger_backchannel_nod)
+
+    async def test_async_tools_wire_only_for_openai_llm(self):
+        self.config.llm.provider = "openai"
+        manager = object()
+        register = Mock()
+        injector = Mock(return_value=MarkerProcessor("injector"))
+        with (
+            patch.object(factory, "register_async_tools", register),
+            patch.object(factory, "NaturalPauseResultInjector", injector),
+        ):
+            built = self.build(
+                enable_async_tools=True, job_manager=manager
+            )
+        register.assert_called_once_with(self.llm, manager)
+        injector.assert_called_once_with(manager, context=built.context)
+        self.assertIs(built.job_manager, manager)
+        self.assertIn(built.result_injector, self.processor_sequence(built))
+
+        self.config.llm.provider = "mock"
+        with patch.object(factory, "register_async_tools") as mock_register:
+            mock_built = self.build(enable_async_tools=True)
+        mock_register.assert_not_called()
+        self.assertIsNone(mock_built.job_manager)
 
     async def test_whisker_server_attaches_observer(self):
         self.config.debug.enable_whisker = True
@@ -194,7 +247,8 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(built.rtvi)
         self.assertIs(processors[0], self.transport.input_processor)
         self.assertIs(processors[1], built.rtvi)
-        self.assertIs(processors[2], self.stt)
+        self.assertIs(processors[2], built.telemetry)
+        self.assertIs(processors[3], self.stt)
 
 
 class EntrypointTests(unittest.IsolatedAsyncioTestCase):
@@ -223,8 +277,30 @@ class EntrypointTests(unittest.IsolatedAsyncioTestCase):
             whisker_server=server, runner=runner, worker=worker
         )
         await factory.run_built_pipeline(built)
-        runner.add_workers.assert_awaited_once_with(server)
-        runner.run.assert_awaited_once_with(worker)
+        runner.add_workers.assert_awaited_once_with(worker, server)
+        runner.run.assert_awaited_once_with()
+
+    async def test_run_exports_telemetry_and_registers_single_worker(self):
+        collector = Mock()
+        export_path = Mock()
+        runner = SimpleNamespace(add_workers=AsyncMock(), run=AsyncMock())
+        worker = object()
+        built = SimpleNamespace(
+            worker=worker,
+            whisker_server=None,
+            runner=runner,
+            telemetry=SimpleNamespace(collector=collector),
+            config=SimpleNamespace(
+                debug=SimpleNamespace(telemetry_dir="metrics")
+            ),
+        )
+        with patch.object(factory, "Path") as path_type:
+            path_type.return_value.__truediv__.return_value = export_path
+            await factory.run_built_pipeline(built)
+        runner.add_workers.assert_awaited_once_with(worker)
+        runner.run.assert_awaited_once_with()
+        collector.export_json.assert_called_once_with(export_path)
+        export_path.parent.mkdir.assert_called_once_with(parents=True, exist_ok=True)
 
     async def test_run_bot_disconnects_reachy_on_failure(self):
         service = FakeReachyService()
