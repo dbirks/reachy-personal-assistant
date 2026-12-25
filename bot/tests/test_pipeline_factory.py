@@ -1,0 +1,301 @@
+"""Unit tests for the Pipecat 1.19 pipeline factory and CLI entrypoint."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
+from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.transports.base_transport import BaseTransport, TransportParams
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
+
+import main
+import pipeline_factory as factory
+from config import BotConfig
+
+
+class MarkerProcessor(FrameProcessor):
+    def __init__(self, label: str):
+        super().__init__()
+        self.label = label
+
+
+class DummyTransport(BaseTransport):
+    def __init__(self):
+        super().__init__()
+        self.input_processor = MarkerProcessor("input")
+        self.output_processor = MarkerProcessor("output")
+        self.params = TransportParams()
+
+    def input(self) -> FrameProcessor:
+        return self.input_processor
+
+    def output(self) -> FrameProcessor:
+        return self.output_processor
+
+
+class FakeReachyService:
+    def __init__(self):
+        self.connected = True
+        self.disconnected = False
+
+    def disconnect(self):
+        self.disconnected = True
+        self.connected = False
+
+    def stop_speaking_motion(self):
+        pass
+
+    def set_listening_pose(self, listening=True):
+        pass
+
+
+class FakeWobbler(MarkerProcessor):
+    def __init__(self, service, **kwargs):
+        super().__init__("wobbler")
+        self.service = service
+        self.reset_count = 0
+
+    def reset_state(self):
+        self.reset_count += 1
+
+
+class FakeEuphon:
+    def __init__(self):
+        self.audio_processor = MarkerProcessor("euphon_audio")
+
+    def agent_audio(self):
+        return self.audio_processor
+
+
+class RecordingWorker:
+    def __init__(self, pipeline, **kwargs):
+        self.pipeline = pipeline
+        self.kwargs = kwargs
+        self.observers = list(kwargs.get("observers") or [])
+
+    def add_observer(self, observer):
+        self.observers.append(observer)
+
+
+class FakeWhiskerServer:
+    def __init__(self, *, host, port):
+        self.host = host
+        self.port = port
+        self.observer = TranscriptionLogObserver()
+
+    def create_observer(self, worker):
+        self.worker = worker
+        return self.observer
+
+
+class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.config = BotConfig()
+        self.transport = DummyTransport()
+        self.stt = MarkerProcessor("stt")
+        self.llm = MarkerProcessor("llm")
+        self.tts = MarkerProcessor("tts")
+        self.reachy = FakeReachyService()
+        self.vad = object()
+        self.strategies = UserTurnStrategies()
+
+    def build(
+        self, *, config=None, euphon=None, whisker_cls=None, worker_cls=None,
+        rtvi_enabled=None,
+    ):
+        config = config or self.config
+        patches = [
+            patch.object(factory, "ReachyWobblerProcessor", FakeWobbler),
+            patch.object(
+                factory,
+                "build_turn_components",
+                return_value=(self.vad, self.strategies, euphon),
+            ),
+        ]
+        if whisker_cls is not None:
+            patches.append(patch.object(factory, "WhiskerServer", whisker_cls))
+        if worker_cls is not None:
+            patches.append(patch.object(factory, "PipelineWorker", worker_cls))
+        if rtvi_enabled is not None:
+            patches.append(
+                patch.object(factory, "_rtvi_enabled", return_value=rtvi_enabled)
+            )
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return factory.build_pipeline(
+            config,
+            self.transport,
+            stt=self.stt,
+            llm=self.llm,
+            tts=self.tts,
+            reachy_service=self.reachy,
+            environ={},
+        )
+
+    @staticmethod
+    def processor_sequence(built):
+        # Pipeline adds its own source and sink around the application processors.
+        return list(built.pipeline.processors)[1:-1]
+
+    async def test_mock_processor_order_and_user_vad(self):
+        built = self.build()
+        processors = self.processor_sequence(built)
+        user = built.context_aggregator.user()
+        assistant = built.context_aggregator.assistant()
+        self.assertEqual(
+            processors,
+            [
+                self.transport.input_processor,
+                self.stt,
+                user,
+                self.llm,
+                self.tts,
+                self.transport.output_processor,
+                built.wobbler,
+                assistant,
+            ],
+        )
+        self.assertIs(user._params.vad_analyzer, self.vad)
+        self.assertIs(user._params.user_turn_strategies, self.strategies)
+        self.assertFalse(hasattr(self.transport.params, "vad_analyzer"))
+
+    async def test_euphon_audio_is_immediately_after_output(self):
+        euphon = FakeEuphon()
+        built = self.build(euphon=euphon)
+        processors = self.processor_sequence(built)
+        output_index = processors.index(self.transport.output_processor)
+        self.assertIs(processors[output_index + 1], euphon.audio_processor)
+        self.assertIs(processors[output_index + 2], built.wobbler)
+        self.assertIs(built.euphon, euphon)
+
+    async def test_whisker_server_attaches_observer(self):
+        self.config.debug.enable_whisker = True
+        built = self.build(
+            whisker_cls=FakeWhiskerServer, worker_cls=RecordingWorker
+        )
+        server = built.whisker_server
+        self.assertIsInstance(server, FakeWhiskerServer)
+        self.assertEqual((server.host, server.port), ("127.0.0.1", 9090))
+        self.assertIs(server.worker, built.worker)
+        self.assertIs(built.worker.observers[-1], server.observer)
+
+    async def test_webrtc_rtvi_follows_transport_input(self):
+        self.config.transport = "webrtc"
+        built = self.build(rtvi_enabled=True)
+        processors = self.processor_sequence(built)
+        self.assertIsNotNone(built.rtvi)
+        self.assertIs(processors[0], self.transport.input_processor)
+        self.assertIs(processors[1], built.rtvi)
+        self.assertIs(processors[2], self.stt)
+
+
+class EntrypointTests(unittest.IsolatedAsyncioTestCase):
+    async def test_client_events_accept_direct_single_argument(self):
+        transport = DummyTransport()
+        transport._register_event_handler("on_client_connected")
+        transport._register_event_handler("on_client_disconnected")
+        service = FakeReachyService()
+        wobbler = FakeWobbler(service)
+        worker = SimpleNamespace(queue_frames=AsyncMock(), cancel=AsyncMock())
+        built = SimpleNamespace(
+            worker=worker, reachy_service=service, wobbler=wobbler
+        )
+        main._wire_transport_events(transport, built)
+        await transport._event_handlers["on_client_connected"].handlers[0](None)
+        await transport._event_handlers["on_client_disconnected"].handlers[0](None)
+        self.assertEqual(worker.queue_frames.await_count, 1)
+        worker.cancel.assert_awaited_once()
+        self.assertEqual(wobbler.reset_count, 1)
+
+    async def test_whisker_worker_is_added_before_run(self):
+        runner = SimpleNamespace(add_workers=AsyncMock(), run=AsyncMock())
+        server = object()
+        worker = object()
+        built = SimpleNamespace(
+            whisker_server=server, runner=runner, worker=worker
+        )
+        await factory.run_built_pipeline(built)
+        runner.add_workers.assert_awaited_once_with(server)
+        runner.run.assert_awaited_once_with(worker)
+
+    async def test_run_bot_disconnects_reachy_on_failure(self):
+        service = FakeReachyService()
+        built = SimpleNamespace(reachy_service=service)
+        runner_args = SimpleNamespace(
+            handle_sigint=False, pipeline_idle_timeout_secs=300.0, cli_args=None
+        )
+        with (
+            patch.object(main.factory, "build_pipeline", return_value=built),
+            patch.object(main, "_wire_transport_events"),
+            patch.object(
+                main.factory,
+                "run_built_pipeline",
+                AsyncMock(side_effect=RuntimeError("stop")),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                await main.run_bot(
+                    DummyTransport(), runner_args, config=BotConfig()
+                )
+        self.assertTrue(service.disconnected)
+
+
+class CommandLineTests(unittest.TestCase):
+    def clean_environment(self):
+        bot_dir = Path(__file__).resolve().parents[1]
+        return {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": str(bot_dir),
+        }
+
+    def test_main_imports_with_zero_environment(self):
+        bot_dir = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            [sys.executable, "-c", "import main; assert callable(main.bot)"],
+            cwd=bot_dir.parent,
+            env=self.clean_environment(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_help_exits_zero_with_zero_environment(self):
+        bot_dir = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            [sys.executable, str(bot_dir / "main.py"), "--help"],
+            cwd=bot_dir.parent,
+            env=self.clean_environment(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--profile", result.stdout)
+        self.assertIn("--reachy-audio", result.stdout)
+
+    def test_browser_params_are_audio_only_without_vad(self):
+        params = main.transport_params["webrtc"]()
+        self.assertTrue(params.audio_in_enabled)
+        self.assertTrue(params.audio_out_enabled)
+        self.assertFalse(params.video_in_enabled)
+        self.assertFalse(hasattr(params, "vad_analyzer"))
+
+    def test_custom_cli_flags_parse(self):
+        args = main.create_parser().parse_args(
+            ["--profile", "mock", "--reachy-audio"]
+        )
+        self.assertEqual(args.profile, "mock")
+        self.assertTrue(args.reachy_audio)
+
+
+if __name__ == "__main__":
+    unittest.main()
