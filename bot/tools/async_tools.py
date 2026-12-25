@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -169,8 +170,34 @@ class NaturalPauseResultInjector(FrameProcessor):
         self.job_manager = job_manager
         self.context = context
         self.callback = callback or on_results or result_callback
-        self.user_speaking = False
-        self.bot_speaking = False
+        self._user_speaking = False
+        self._bot_speaking = False
+        self._delivery_lock = asyncio.Lock()
+        set_callback = getattr(job_manager, "set_on_job_finished", None)
+        if callable(set_callback):
+            set_callback(self.notify_job_finished)
+
+    @property
+    def user_speaking(self) -> bool:
+        return self._user_speaking
+
+    @user_speaking.setter
+    def user_speaking(self, value: bool) -> None:
+        self._user_speaking = value
+
+    @property
+    def bot_speaking(self) -> bool:
+        return self._bot_speaking
+
+    @bot_speaking.setter
+    def bot_speaking(self, value: bool) -> None:
+        self._bot_speaking = value
+
+    async def notify_job_finished(self, job: BackgroundJob | None = None) -> None:
+        """Deliver now when quiet, or leave the result for the next pause."""
+        if self._user_speaking or self._bot_speaking:
+            return
+        await self._inject_ready_results()
 
     async def process_frame(self, frame: Any, direction: FrameDirection) -> None:
         """Update speaking state and trigger delivery at a true pause."""
@@ -191,23 +218,24 @@ class NaturalPauseResultInjector(FrameProcessor):
                 await self._inject_ready_results()
 
     async def _inject_ready_results(self) -> None:
-        if self.user_speaking or self.bot_speaking:
-            return
-        ready = self.job_manager.pop_ready_results()
-        if not ready:
-            return
-        if self.context is not None:
-            lines = ["Background task update(s):"]
-            for job in ready:
-                if job.status == "completed":
-                    detail = job.result_summary or "Completed."
-                else:
-                    detail = job.error or f"Status: {job.status}."
-                lines.append(f"{job.job_id} ({job.status}): {detail}")
-            self.context.add_message({"role": "system", "content": "\n".join(lines)})
-        if self.callback is not None:
-            result = self.callback(ready)
-            if inspect.isawaitable(result):
-                await result
-        else:
-            await self.push_frame(LLMRunFrame())
+        async with self._delivery_lock:
+            if self._user_speaking or self._bot_speaking:
+                return
+            ready = self.job_manager.pop_ready_results()
+            if not ready:
+                return
+            if self.context is not None:
+                lines = ["Background task update(s):"]
+                for job in ready:
+                    if job.status == "completed":
+                        detail = job.result_summary or "Completed."
+                    else:
+                        detail = job.error or f"Status: {job.status}."
+                    lines.append(f"{job.job_id} ({job.status}): {detail}")
+                self.context.add_message({"role": "system", "content": "\n".join(lines)})
+            if self.callback is not None:
+                result = self.callback(ready)
+                if inspect.isawaitable(result):
+                    await result
+            else:
+                await self.push_frame(LLMRunFrame())

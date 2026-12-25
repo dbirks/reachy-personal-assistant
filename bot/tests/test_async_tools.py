@@ -30,6 +30,7 @@ from tools.job_manager import (
     make_openai_backend_runner,
 )
 from tools.vision_tool import OnDemandVisionTool
+from tools.web_search import SearchResult, async_web_search, format_search_results
 
 
 async def wait_for_status(job, status: str) -> None:
@@ -134,6 +135,143 @@ class BackgroundJobManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0].headers["Authorization"], "Bearer test-key")
 
 
+    async def test_openai_backend_runner_runs_bounded_search_tool_loop(self) -> None:
+        requests = []
+        search_calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(json.loads(request.content))
+            if len(requests) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call-1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "web_search",
+                                                "arguments": json.dumps({"query": "latest news"}),
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "A clean spoken answer."}}]}
+            )
+
+        async def search_fn(query: str):
+            search_calls.append(query)
+            return [SearchResult("Latest", "Current information", "https://example.com", "test")]
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            runner = make_openai_backend_runner(
+                "http://localhost:8000/v1",
+                "test-key",
+                "reasoning-test",
+                reasoning_effort="medium",
+                enable_web_search=True,
+                search_fn=search_fn,
+                http_client=client,
+            )
+            result = await runner("Find latest news", "research")
+
+        self.assertEqual(result, "A clean spoken answer.")
+        self.assertEqual(search_calls, ["latest news"])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]["reasoning_effort"], "medium")
+        self.assertEqual(requests[0]["tools"][0]["function"]["name"], "web_search")
+        self.assertEqual(
+            [message["role"] for message in requests[1]["messages"]],
+            ["system", "user", "assistant", "tool"],
+        )
+        self.assertIn("Current information", requests[1]["messages"][-1]["content"])
+
+
+class WebSearchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_duckduckgo_html_is_normalized_and_formatted(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.method, "POST")
+            return httpx.Response(
+                200,
+                text="""
+                <div class="result"><a class="result__a"
+                  href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Farticle">
+                  Example <b>title</b></a>
+                  <a class="result__snippet">A &amp; <b>useful</b> snippet</a></div>
+                """,
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            results = await async_web_search("example", http_client=client)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].title, "Example title")
+        self.assertEqual(results[0].snippet, "A & useful snippet")
+        self.assertEqual(results[0].url, "https://example.com/article")
+        self.assertEqual(results[0].source, "DuckDuckGo")
+        self.assertIn("- Example title:", format_search_results(results))
+
+    async def test_duckduckgo_json_is_normalized(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "RelatedTopics": [
+                        {"Text": "Python - language", "FirstURL": "https://python.org"}
+                    ]
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            results = await async_web_search("Python", http_client=client)
+        self.assertEqual(results[0].title, "Python")
+        self.assertEqual(results[0].url, "https://python.org")
+
+    async def test_wikipedia_fallback_handles_empty_and_error_responses(self) -> None:
+        for status in (200, 500):
+            with self.subTest(status=status):
+                def handler(request: httpx.Request, status: int = status) -> httpx.Response:
+                    if "duckduckgo" in str(request.url):
+                        return httpx.Response(status, text="" if status == 200 else "error")
+                    return httpx.Response(
+                        200,
+                        json={
+                            "query": {
+                                "search": [
+                                    {
+                                        "title": "Example",
+                                        "snippet": "<b>Wikipedia</b> summary",
+                                        "pageid": 42,
+                                    }
+                                ]
+                            }
+                        },
+                    )
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    results = await async_web_search("example", http_client=client)
+                self.assertEqual(results[0].source, "Wikipedia")
+                self.assertEqual(results[0].snippet, "Wikipedia summary")
+                self.assertEqual(results[0].url, "https://en.wikipedia.org/?curid=42")
+
+    async def test_network_errors_return_an_empty_list(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("offline", request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            self.assertEqual(await async_web_search("offline", http_client=client), [])
+
+
 class FakeLLM:
     def __init__(self) -> None:
         self.registrations = {}
@@ -209,6 +347,46 @@ class AsyncToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("The answer is ready.", context.messages[0]["content"])
         await injector.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
         callback.assert_awaited_once()
+
+
+    async def test_job_finished_delivers_immediately_when_room_is_quiet(self) -> None:
+        async def runner(query: str, kind: str) -> str:
+            return "Ready now."
+
+        manager = BackgroundJobManager(runner=runner)
+        context = LLMContext()
+        callback = AsyncMock()
+        NaturalPauseResultInjector(
+            manager, context=context, callback=callback, enable_direct_mode=True
+        )
+        job = manager.submit("question")
+        await wait_for_status(job, "completed")
+        async with asyncio.timeout(1):
+            while callback.await_count == 0:
+                await asyncio.sleep(0.001)
+        callback.assert_awaited_once()
+        self.assertIn("Ready now.", context.messages[0]["content"])
+
+    async def test_job_finished_defers_until_user_stops_speaking(self) -> None:
+        async def runner(query: str, kind: str) -> str:
+            return "Ready after pause."
+
+        manager = BackgroundJobManager(runner=runner)
+        context = LLMContext()
+        callback = AsyncMock()
+        injector = NaturalPauseResultInjector(
+            manager, context=context, callback=callback, enable_direct_mode=True
+        )
+        injector.user_speaking = True
+        job = manager.submit("question")
+        await wait_for_status(job, "completed")
+        await asyncio.sleep(0)
+        callback.assert_not_awaited()
+        await injector.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        callback.assert_awaited_once()
+        await injector.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        callback.assert_awaited_once()
+        self.assertEqual(len(context.messages), 1)
 
 
 class VisionToolTests(unittest.IsolatedAsyncioTestCase):
