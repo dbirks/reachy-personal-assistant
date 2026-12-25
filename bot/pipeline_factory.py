@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from loguru import logger
 from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -55,6 +56,9 @@ make_mock_slow_runner = None
 build_async_tools_schema = None
 register_async_tools = None
 NaturalPauseResultInjector = None
+AttentionGateProcessor = None
+ReachyDaemonGazeProvider = None
+RNNoiseFilter = None
 
 
 @dataclass
@@ -73,6 +77,8 @@ class BuiltPipeline:
     telemetry: Any | None = None
     backchannel: Any | None = None
     job_manager: Any | None = None
+    attention_gate: Any | None = None
+    audio_in_filter: Any | None = None
 
 
 def _load(name: str, *module_names: str) -> Any:
@@ -195,6 +201,92 @@ def _config_resolver(name: str) -> Any:
     return _load(name, "config", "bot.config")
 
 
+def _make_attention_gate(config: Any) -> Any:
+    """Build the optional transcript gate without importing it in open mode."""
+    attention = getattr(config, "attention", None)
+    mode = getattr(attention, "mode", "open") or "open"
+    if mode == "open":
+        return None
+
+    robot = getattr(config, "robot", None)
+    gaze_provider = None
+    if (
+        getattr(attention, "use_daemon_gaze", False)
+        and getattr(robot, "mode", "mock") != "mock"
+    ):
+        provider_cls = _load(
+            "ReachyDaemonGazeProvider",
+            "attention.gaze_source",
+            "bot.attention.gaze_source",
+        )
+        gaze_provider = provider_cls(
+            host=getattr(robot, "host", "localhost"),
+            port=getattr(robot, "port", 8000),
+        )
+
+    gate_cls = _load(
+        "AttentionGateProcessor",
+        "attention.attention_gate",
+        "bot.attention.attention_gate",
+    )
+    kwargs = {
+        "mode": mode,
+        "gaze_provider": gaze_provider,
+        "wake_names": getattr(attention, "wake_names", None),
+        "engagement_window_secs": getattr(
+            attention, "engagement_window_secs", 20.0
+        ),
+    }
+    if kwargs["wake_names"] is None:
+        del kwargs["wake_names"]
+    if kwargs["engagement_window_secs"] is None:
+        kwargs["engagement_window_secs"] = 20.0
+    return gate_cls(**_supported_kwargs(gate_cls, kwargs))
+
+
+def build_audio_in_filter(config: Any) -> Any:
+    """Return the configured input filter, or ``None`` when unavailable."""
+    filter_config = getattr(config, "audio_filter", None)
+    if getattr(filter_config, "provider", "none") != "rnnoise":
+        return None
+    try:
+        # An injected class is useful for offline tests and alternate builds.
+        injected = globals().get("RNNoiseFilter")
+        if injected is not None:
+            return injected()
+        module = importlib.import_module("pipecat.audio.filters.rnnoise_filter")
+        # Pipecat sets this to None when the optional wheel is absent.
+        if getattr(module, "RNNoise", True) is None:
+            raise ImportError("pyrnnoise is not installed")
+        return module.RNNoiseFilter()
+    except (ImportError, AttributeError) as exc:
+        logger.warning(
+            f"RNNoise audio input filtering is unavailable ({exc}); "
+            "continuing without audio filtering"
+        )
+        return None
+
+
+def _attach_audio_in_filter(
+    transport: BaseTransport, input_processor: Any, audio_filter: Any
+) -> None:
+    """Attach a filter before Pipecat starts the input transport."""
+    if audio_filter is None:
+        return
+    setter = getattr(input_processor, "set_audio_in_filter", None)
+    if callable(setter):
+        setter(audio_filter)
+        return
+    # Lightweight test transports often expose params but no input setter.
+    for owner in (input_processor, transport):
+        params = getattr(owner, "params", None)
+        if params is None:
+            params = getattr(owner, "_params", None)
+        if params is not None and hasattr(params, "audio_in_filter"):
+            params.audio_in_filter = audio_filter
+            return
+
+
 def _make_reachy_service(config: Any) -> Any:
     cls = _load("ReachyService", *_project_modules("reachy_service"))
     robot = config.robot
@@ -263,6 +355,9 @@ def build_pipeline(
 ) -> BuiltPipeline:
     """Construct a Pipecat 1.19 worker pipeline from a bot configuration."""
     env = os.environ if environ is None else environ
+    audio_in_filter = build_audio_in_filter(config)
+    input_processor = transport.input()
+    _attach_audio_in_filter(transport, input_processor, audio_in_filter)
     needs_resolution = stt is None or tts is None or llm is None
     if needs_resolution:
         resolve_key = _config_resolver("resolve_api_key")
@@ -334,6 +429,7 @@ def build_pipeline(
         context = LLMContext(
             [{"role": "system", "content": config.llm.system_prompt}]
         )
+    attention_gate = _make_attention_gate(config)
     user_params = LLMUserAggregatorParams(
         vad_analyzer=vad, user_turn_strategies=turn_strategies
     )
@@ -407,11 +503,14 @@ def build_pipeline(
         )(job_manager, context=context)
 
     rtvi = RTVIProcessor() if _rtvi_enabled(config, transport) else None
-    processors: list[Any] = [transport.input()]
+    processors: list[Any] = [input_processor]
     if rtvi is not None:
         processors.append(rtvi)
     processors.append(telemetry)
-    processors.extend([stt, context_aggregator.user(), llm])
+    processors.append(stt)
+    if attention_gate is not None:
+        processors.append(attention_gate)
+    processors.extend([context_aggregator.user(), llm])
     if config.llm.provider != "mock":
         sanitizer_cls = _load(
             "SpokenTextSanitizerProcessor", *_project_modules("chat_llm")
@@ -485,6 +584,8 @@ def build_pipeline(
         telemetry=telemetry,
         backchannel=backchannel,
         job_manager=job_manager if async_tools_active else None,
+        attention_gate=attention_gate,
+        audio_in_filter=audio_in_filter,
     )
     # Keep convenient handles for entrypoints without expanding the public
     # dataclass contract.

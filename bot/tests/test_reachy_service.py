@@ -298,6 +298,41 @@ class ReachyTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[0].num_channels, 1)
         self.assertEqual(len(frames[0].audio), 8)
         self.assertEqual(np.frombuffer(frames[0].audio, dtype=np.int16).dtype, np.int16)
+        self.assertEqual(input_transport.input_stats["frames_emitted"], 1)
+        self.assertEqual(input_transport.input_stats["empty_polls"], 0)
+
+    async def test_empty_mic_watchdog_warns_and_tracks_stats(self):
+        media = FakeMedia()
+        input_transport = ReachyLocalTransport(media, watchdog_secs=3.0).input()
+        input_transport._running = True
+        polls = 0
+
+        def empty_sample():
+            nonlocal polls
+            polls += 1
+            if polls == 3:
+                input_transport._running = False
+            return None
+
+        media.get_audio_sample = empty_sample
+        clock = Mock(side_effect=[0.0, 4.0, 5.0, 14.0])
+        with (
+            patch(
+                "services.reachy_transport.time",
+                SimpleNamespace(monotonic=clock),
+            ),
+            patch("services.reachy_transport.logger.warning") as warning,
+        ):
+            await input_transport._poll_audio()
+
+        self.assertEqual(
+            input_transport.input_stats,
+            {"frames_emitted": 0, "empty_polls": 3, "watchdog_warnings": 2},
+        )
+        self.assertEqual(warning.call_count, 2)
+        first = warning.call_args_list[0]
+        message = first.args[0] % first.args[1:] if len(first.args) > 1 else first.args[0]
+        self.assertIn("0 samples for 4.0s", message)
 
     async def test_output_is_float32_and_reaches_media(self):
         media = FakeMedia(output_rate=24000)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -79,6 +80,9 @@ class _ReachyInputTransport(BaseInputTransport):
         input_sample_rate: int,
         on_client_connected: Callable[[], Awaitable[None]] | None = None,
         on_client_disconnected: Callable[[], Awaitable[None]] | None = None,
+        *,
+        watchdog_secs: float = 3.0,
+        watchdog_interval_secs: float = 10.0,
     ):
         super().__init__(params)
         self._media = media
@@ -89,6 +93,18 @@ class _ReachyInputTransport(BaseInputTransport):
         self._poll_task: asyncio.Task | None = None
         self._running = False
         self._connected = False
+        self.watchdog_secs = float(watchdog_secs)
+        self.watchdog_interval_secs = float(watchdog_interval_secs)
+        self.input_stats = {
+            "frames_emitted": 0,
+            "empty_polls": 0,
+            "watchdog_warnings": 0,
+        }
+        # Initialized when polling starts; construction may happen long before
+        # the transport is started.
+        self.last_sample_ts = 0.0
+        self._consecutive_empty_polls = 0
+        self._last_watchdog_warning_ts = float("-inf")
 
     async def setup(self, setup: FrameProcessorSetup):
         await super().setup(setup)
@@ -113,16 +129,43 @@ class _ReachyInputTransport(BaseInputTransport):
         await self.push_frame(ClientConnectedFrame())
 
     async def _poll_audio(self):
+        # A poll loop is a new capture session, even in isolated tests where
+        # callers set ``_running`` directly instead of invoking ``start``.
+        self.last_sample_ts = time.monotonic()
+        self._consecutive_empty_polls = 0
+        self._last_watchdog_warning_ts = float("-inf")
         while self._running:
+            poll_failed = False
             try:
                 samples = await asyncio.to_thread(self._media.get_audio_sample)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                poll_failed = True
+                samples = None
                 logger.warning("Reachy audio input failed: %s", exc)
-                await asyncio.sleep(0.05)
-                continue
-            if samples is not None:
+
+            now = time.monotonic()
+            if samples is None:
+                self.input_stats["empty_polls"] += 1
+                self._consecutive_empty_polls += 1
+                silent_for = max(0.0, now - self.last_sample_ts)
+                if (
+                    silent_for >= self.watchdog_secs
+                    and now - self._last_watchdog_warning_ts
+                    >= self.watchdog_interval_secs
+                ):
+                    logger.warning(
+                        f"Reachy audio input has produced 0 samples for {silent_for:.1f}s — "
+                        "USB audio capture may be wedged in PipeWire or busy; "
+                        "try replugging USB or using browser WebRTC mode"
+                    )
+                    self.input_stats["watchdog_warnings"] += 1
+                    self._last_watchdog_warning_ts = now
+            else:
+                self.last_sample_ts = now
+                self._consecutive_empty_polls = 0
+                self._last_watchdog_warning_ts = float("-inf")
                 mono = _mono_float32(samples)
                 pcm = _resample_float32(mono, self._media_input_rate, self._input_sample_rate)
                 if pcm.size:
@@ -133,7 +176,10 @@ class _ReachyInputTransport(BaseInputTransport):
                             num_channels=1,
                         )
                     )
-            await asyncio.sleep(0.005 if samples is not None else 0.01)
+                    self.input_stats["frames_emitted"] += 1
+            await asyncio.sleep(
+                0.05 if poll_failed else (0.005 if samples is not None else 0.01)
+            )
 
     async def _stop_input(self) -> None:
         self._running = False
@@ -309,6 +355,8 @@ class ReachyLocalTransport(BaseTransport):
         input_sample_rate: int = 16000,
         output_sample_rate: int = 16000,
         max_output_queue: int = 64,
+        watchdog_secs: float = 3.0,
+        watchdog_interval_secs: float = 10.0,
     ):
         super().__init__()
         if params is None:
@@ -331,6 +379,8 @@ class ReachyLocalTransport(BaseTransport):
         self._input_sample_rate = input_sample_rate
         self._output_sample_rate = output_sample_rate
         self._max_output_queue = max_output_queue
+        self._watchdog_secs = float(watchdog_secs)
+        self._watchdog_interval_secs = float(watchdog_interval_secs)
         self._input: _ReachyInputTransport | None = None
         self._output: _ReachyOutputTransport | None = None
         self._register_event_handler("on_client_connected")
@@ -340,6 +390,11 @@ class ReachyLocalTransport(BaseTransport):
     def media(self) -> Any:
         return self._media
 
+    @property
+    def input_stats(self) -> dict[str, int]:
+        """Diagnostics from the lazily created input transport."""
+        return self.input().input_stats
+
     def input(self) -> FrameProcessor:
         if self._input is None:
             self._input = _ReachyInputTransport(
@@ -348,6 +403,8 @@ class ReachyLocalTransport(BaseTransport):
                 self._input_sample_rate,
                 on_client_connected=self._on_client_connected,
                 on_client_disconnected=self._on_client_disconnected,
+                watchdog_secs=self._watchdog_secs,
+                watchdog_interval_secs=self._watchdog_interval_secs,
             )
         return self._input
 

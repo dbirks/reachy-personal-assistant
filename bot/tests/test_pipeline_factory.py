@@ -113,6 +113,16 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         self.reachy = FakeReachyService()
         self.vad = object()
         self.strategies = UserTurnStrategies()
+        # Keep these tests runnable before the sibling config worker lands.
+        if not hasattr(self.config, "attention"):
+            self.config.__dict__["attention"] = SimpleNamespace(
+                mode="open",
+                wake_names=["reachy"],
+                engagement_window_secs=20.0,
+                use_daemon_gaze=True,
+            )
+        if not hasattr(self.config, "audio_filter"):
+            self.config.__dict__["audio_filter"] = SimpleNamespace(provider="none")
 
     def build(
         self, *, config=None, euphon=None, whisker_cls=None, worker_cls=None,
@@ -295,6 +305,68 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(processors[1], built.rtvi)
         self.assertIs(processors[2], built.telemetry)
         self.assertIs(processors[3], self.stt)
+
+    async def test_attention_gate_order_and_daemon_gaze(self):
+        self.config.attention.mode = "wake_or_gaze"
+        self.config.attention.use_daemon_gaze = True
+        self.config.robot.mode = "robot"
+        gate = MarkerProcessor("attention")
+        provider = object()
+        provider_cls = Mock(return_value=provider)
+        gate_cls = Mock(return_value=gate)
+        with (
+            patch.object(factory, "ReachyDaemonGazeProvider", provider_cls),
+            patch.object(factory, "AttentionGateProcessor", gate_cls),
+        ):
+            built = self.build()
+        processors = self.processor_sequence(built)
+        self.assertIs(built.attention_gate, gate)
+        self.assertIs(processors[processors.index(self.stt) + 1], gate)
+        self.assertIs(
+            processors[processors.index(gate) + 1],
+            built.context_aggregator.user(),
+        )
+        provider_cls.assert_called_once_with(
+            host=self.config.robot.host, port=self.config.robot.port
+        )
+        self.assertIs(gate_cls.call_args.kwargs["gaze_provider"], provider)
+
+    async def test_attention_gate_does_not_connect_gaze_in_mock_mode(self):
+        self.config.attention.mode = "wake_only"
+        self.config.attention.use_daemon_gaze = True
+        provider_cls = Mock()
+        with (
+            patch.object(factory, "ReachyDaemonGazeProvider", provider_cls),
+            patch.object(
+                factory, "AttentionGateProcessor", Mock(return_value=MarkerProcessor("gate"))
+            ) as gate_cls,
+        ):
+            built = self.build()
+        provider_cls.assert_not_called()
+        self.assertIsNone(gate_cls.call_args.kwargs["gaze_provider"])
+        self.assertIsNotNone(built.attention_gate)
+
+    async def test_audio_filter_fallback_injection_and_attachment(self):
+        self.assertIsNone(factory.build_audio_in_filter(self.config))
+        self.config.audio_filter.provider = "rnnoise"
+        missing_module = SimpleNamespace(RNNoise=None)
+        with (
+            patch.object(factory.importlib, "import_module", return_value=missing_module),
+            patch.object(factory.logger, "warning") as warning,
+        ):
+            self.assertIsNone(factory.build_audio_in_filter(self.config))
+        warning.assert_called_once()
+
+        filter_instance = object()
+        with patch.object(
+            factory, "RNNoiseFilter", Mock(return_value=filter_instance)
+        ) as filter_cls:
+            self.assertIs(factory.build_audio_in_filter(self.config), filter_instance)
+        filter_cls.assert_called_once_with()
+        with patch.object(factory, "build_audio_in_filter", return_value=filter_instance):
+            built = self.build()
+        self.assertIs(self.transport.params.audio_in_filter, filter_instance)
+        self.assertIs(built.audio_in_filter, filter_instance)
 
 
 class EntrypointTests(unittest.IsolatedAsyncioTestCase):
