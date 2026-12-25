@@ -1,0 +1,130 @@
+schema_version: 1
+sample_rate: 16000
+scenarios:
+  - name: thinking_pause
+    description: A natural pause inside one user utterance must not end the turn.
+    duration_ms: 2400
+    segments:
+      - {type: user_speech, start_ms: 0, end_ms: 600, text: "Can you tell me"}
+      - {type: user_pause, start_ms: 600, end_ms: 1400}
+      - {type: user_speech, start_ms: 1400, end_ms: 2200, text: "about Mars?"}
+      - {type: user_pause, start_ms: 2200, end_ms: 2400}
+    expectations: {expect_premature_reply: false}
+  - name: hesitation_self_correction
+    description: Hesitation and a self-correction are not separate turns.
+    duration_ms: 2800
+    segments:
+      - {type: user_speech, start_ms: 0, end_ms: 500, text: "I think, um"}
+      - {type: user_pause, start_ms: 500, end_ms: 900}
+      - {type: user_speech, start_ms: 900, end_ms: 1400, text: "actually,"}
+      - {type: user_pause, start_ms: 1400, end_ms: 1800}
+      - {type: user_speech, start_ms: 1800, end_ms: 2500, text: "let me rephrase that"}
+      - {type: user_pause, start_ms: 2500, end_ms: 2800}
+    expectations: {expect_premature_reply: false}
+  - name: listener_backchannel
+    description: Short listener responses must not interrupt assistant playback.
+    duration_ms: 2800
+    segments:
+      - {type: assistant_speech, start_ms: 0, end_ms: 2800, text: "Here is what I found."}
+      - {type: user_backchannel, start_ms: 650, end_ms: 850, text: "Yeah"}
+      - {type: user_backchannel, start_ms: 1450, end_ms: 1650, text: "mm-hmm"}
+    expectations:
+      expect_premature_reply: false
+      expect_barge_in_stop: false
+      expect_keep_talking_on_backchannel: true
+      max_stop_latency_ms: 200
+  - name: hard_barge_in
+    description: A firm user interruption must stop playback promptly.
+    duration_ms: 3200
+    segments:
+      - {type: assistant_speech, start_ms: 0, end_ms: 3200, text: "This answer should not continue."}
+      - {type: user_barge_in, start_ms: 900, end_ms: 1500, text: "Stop! Wait."}
+    expectations:
+      expect_premature_reply: false
+      expect_barge_in_stop: true
+      max_stop_latency_ms: 200
+  - name: ambient_noise
+    description: Brief clicks and a cough are not user speech.
+    duration_ms: 2400
+    segments:
+      - {type: user_pause, start_ms: 0, end_ms: 350}
+      - {type: ambient_noise, start_ms: 350, end_ms: 380}
+      - {type: user_pause, start_ms: 380, end_ms: 1050}
+      - {type: ambient_noise, start_ms: 1050, end_ms: 1130}
+      - {type: user_pause, start_ms: 1130, end_ms: 1800}
+      - {type: ambient_noise, start_ms: 1800, end_ms: 1830}
+      - {type: user_pause, start_ms: 1830, end_ms: 2400}
+    expectations:
+      expect_premature_reply: false
+      expect_self_trigger: false
+  - name: long_story_clause_pauses
+    description: Clause pauses and listener nods preserve the user turn.
+    duration_ms: 4000
+    segments:
+      - {type: user_speech, start_ms: 0, end_ms: 650, text: "I was thinking about Mars,"}
+      - {type: user_pause, start_ms: 650, end_ms: 850}
+      - {type: user_speech, start_ms: 850, end_ms: 1500, text: "and I remembered the moon,"}
+      - {type: user_pause, start_ms: 1500, end_ms: 1700}
+      - {type: user_speech, start_ms: 1700, end_ms: 2450, text: "which is much smaller."}
+      - {type: user_backchannel, start_ms: 2450, end_ms: 2630, text: "mm-hmm"}
+      - {type: user_speech, start_ms: 2630, end_ms: 3400, text: "Maybe we should visit both."}
+      - {type: user_backchannel, start_ms: 3400, end_ms: 3580, text: "Yeah"}
+      - {type: user_pause, start_ms: 3580, end_ms: 4000}
+    expectations:
+      expect_premature_reply: false
+      expect_keep_talking_on_backchannel: true
+  - name: background_tool_while_chatting
+    description: A delegated query can finish while casual conversation continues.
+    duration_ms: 5000
+    segments:
+      - {type: user_speech, start_ms: 0, end_ms: 700, text: "Can you check that in the background?"}
+      - {type: user_pause, start_ms: 700, end_ms: 1100}
+      - {type: user_speech, start_ms: 1100, end_ms: 1900, text: "What is the weather like tomorrow?"}
+      - {type: user_pause, start_ms: 1900, end_ms: 2200}
+      - {type: assistant_speech, start_ms: 2200, end_ms: 4200, text: "I am still working on that query."}
+      - {type: user_backchannel, start_ms: 2800, end_ms: 3000, text: "Yeah"}
+      - {type: user_pause, start_ms: 3000, end_ms: 5000}
+    expectations:
+      expect_premature_reply: false
+      expect_keep_talking_on_backchannel: true
+  - name: explicit_cancel_and_timeout
+    description: A clean cancellation is followed by quiet timeout handling.
+    duration_ms: 4400
+    segments:
+      - {type: user_speech, start_ms: 0, end_ms: 650, text: "Please run that query in the background."}
+      - {type: user_pause, start_ms: 650, end_ms: 700}
+      - {type: assistant_speech, start_ms: 700, end_ms: 2800, text: "The query is running."}
+      - {type: user_barge_in, start_ms: 1200, end_ms: 1800, text: "Cancel that."}
+      - {type: assistant_speech, start_ms: 2800, end_ms: 3600, text: "Cancelled."}
+      - {type: user_pause, start_ms: 3600, end_ms: 4400}
+    expectations:
+      expect_premature_reply: false
+      expect_barge_in_stop: true
+      max_stop_latency_ms: 200
+  - name: rapid_alternating_qa
+    description: Three short exchanges must not clip or reuse stale audio.
+    duration_ms: 5200
+    segments:
+      - {type: user_speech, start_ms: 0, end_ms: 500, text: "What is Mars?"}
+      - {type: assistant_speech, start_ms: 600, end_ms: 1400, text: "Mars is red."}
+      - {type: user_speech, start_ms: 1500, end_ms: 2000, text: "What is Venus?"}
+      - {type: assistant_speech, start_ms: 2100, end_ms: 2900, text: "Venus is hot."}
+      - {type: user_speech, start_ms: 3000, end_ms: 3500, text: "Which is bigger?"}
+      - {type: assistant_speech, start_ms: 3600, end_ms: 4600, text: "Mars is bigger."}
+      - {type: user_pause, start_ms: 4600, end_ms: 5200}
+    expectations:
+      expect_premature_reply: false
+      expect_no_clipped_audio: true
+      expect_no_stale_audio: true
+  - name: idle_and_reconnect
+    description: Extended silence and reconnection produce no spurious chatter.
+    duration_ms: 8000
+    segments:
+      - {type: user_pause, start_ms: 0, end_ms: 2500}
+      - {type: user_speech, start_ms: 2500, end_ms: 3300, text: "Are you still there?"}
+      - {type: user_pause, start_ms: 3300, end_ms: 4000}
+      - {type: assistant_speech, start_ms: 4000, end_ms: 5200, text: "I am here."}
+      - {type: user_pause, start_ms: 5200, end_ms: 8000}
+    expectations:
+      expect_premature_reply: false
+      expect_self_trigger: false
