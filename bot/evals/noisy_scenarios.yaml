@@ -1,0 +1,19 @@
+schema_version: 1
+sample_rate: 16000
+description: Offline addressed-speech regression scenarios for noisy-room evaluation.
+scenarios:
+  - {id: quiet_direct_question, regime: quiet, snr_db: null, utterance: "What can you do?", addressed: false, gaze_at_robot: false, prior_engaged: false, expect_respond: true, expect_respond_gated: false, description: "Open mode answers an unheralded direct question; gated modes need attention."}
+  - {id: quiet_addressed_question, regime: quiet, snr_db: 15, utterance: "Hey Reachy, what time is it?", addressed: true, gaze_at_robot: false, prior_engaged: false, expect_respond: true, expect_respond_gated: true}
+  - {id: quiet_gaze_question, regime: quiet, snr_db: null, utterance: "Could you help me?", addressed: true, gaze_at_robot: true, prior_engaged: false, expect_respond: true, expect_respond_gated: true}
+  - {id: quiet_unaddressed_chatter, regime: quiet, snr_db: 15, utterance: "The kettle is boiling", addressed: false, gaze_at_robot: false, prior_engaged: false, expect_respond: false, expect_respond_gated: false}
+  - {id: quiet_followup, regime: quiet, snr_db: null, utterance: "And what about tomorrow?", addressed: true, gaze_at_robot: false, prior_engaged: true, expect_respond: true, expect_respond_gated: true}
+  - {id: kids_squeaking_background, regime: kids_home, snr_db: 10, utterance: "A child squeaks nearby", addressed: false, gaze_at_robot: false, prior_engaged: false, expect_respond: false, expect_respond_gated: false}
+  - {id: kids_laughter_background, regime: kids_home, snr_db: 15, utterance: "Children are laughing", addressed: false, gaze_at_robot: false, prior_engaged: false, expect_respond: false, expect_respond_gated: false}
+  - {id: parent_timer_kids_background, regime: kids_home, snr_db: 5, utterance: "Hey Reachy, set a timer", addressed: true, gaze_at_robot: false, prior_engaged: false, expect_respond: true, expect_respond_gated: true}
+  - {id: kids_crying_chatter, regime: kids_home, snr_db: 0, utterance: "A baby cries while family members chat", addressed: false, gaze_at_robot: false, prior_engaged: false, expect_respond: false, expect_respond_gated: false}
+  - {id: kids_side_conversation_gaze, regime: kids_home, snr_db: 10, utterance: "A side conversation near the robot", addressed: false, gaze_at_robot: true, prior_engaged: false, expect_respond: false, expect_respond_gated: false}
+  - {id: conference_side_conversation, regime: conference_babble, snr_db: 0, utterance: "A nearby side conversation", addressed: false, gaze_at_robot: false, prior_engaged: false, expect_respond: false, expect_respond_gated: false}
+  - {id: conference_attendee_direct_question, regime: conference_babble, snr_db: 5, utterance: "What can you do?", addressed: true, gaze_at_robot: true, prior_engaged: false, expect_respond: true, expect_respond_gated: true}
+  - {id: conference_followup, regime: conference_babble, snr_db: 10, utterance: "And what about tomorrow?", addressed: true, gaze_at_robot: false, prior_engaged: true, expect_respond: true, expect_respond_gated: true}
+  - {id: conference_stray_yeah, regime: conference_babble, snr_db: 0, utterance: "yeah", addressed: false, gaze_at_robot: true, prior_engaged: false, expect_respond: false, expect_respond_gated: false}
+  - {id: conference_dense_babble, regime: conference_babble, snr_db: 10, utterance: "Several people are talking nearby", addressed: false, gaze_at_robot: false, prior_engaged: false, expect_respond: false, expect_respond_gated: false}
