@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -14,6 +15,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat_euphon_vad_r.frames import EuphonEventFrame
 
+from config import TurnConfig
 from turn import factory
 from turn.backchannel import BackchannelReactionProcessor
 from turn.factory import build_turn_bundle
@@ -46,8 +48,10 @@ class FakeEuphon:
         self.vad = object()
         self.strategies = object()
         self.audio = object()
+        self.vad_params = None
 
-    def vad_analyzer(self):
+    def vad_analyzer(self, *, params=None):
+        self.vad_params = params
         return self.vad
 
     def user_turn_strategies(self):
@@ -107,6 +111,39 @@ class FactoryTests(unittest.TestCase):
         build_turn_bundle(config(detector="euphon", euphon_reaction_rate="off"), euphon_cls=FakeEuphon)
         self.assertFalse(FakeEuphon.kwargs["reactions"])
         self.assertEqual(FakeEuphon.kwargs["options"]["reaction_rate"], "off")
+
+    def test_euphon_vad_params_reach_engine(self):
+        # Calibrated noise-tolerance settings must reach EuphonVADR.vad_analyzer
+        # so distant background chatter does not trigger speech starts.
+        cfg = TurnConfig(
+            detector="euphon",
+            vad_confidence=0.72,
+            vad_start_secs=0.22,
+            vad_min_volume=0.45,
+        )
+        bundle = build_turn_bundle(cfg, euphon_cls=FakeEuphon)
+        self.assertIs(bundle.vad_analyzer, bundle.euphon.vad)
+        self.assertEqual(
+            bundle.euphon.vad_params,
+            VADParams(
+                confidence=0.72,
+                start_secs=0.22,
+                stop_secs=0.2,
+                min_volume=0.45,
+            ),
+        )
+
+    def test_euphon_vad_params_fallback_for_legacy_engine(self):
+        # Engines (or test fakes) whose vad_analyzer() takes no params must
+        # still work; the factory falls back gracefully.
+        class LegacyEuphon(FakeEuphon):
+            def vad_analyzer(self):  # no ``params`` keyword accepted
+                return self.vad
+
+        bundle = build_turn_bundle(
+            config(detector="euphon"), euphon_cls=LegacyEuphon
+        )
+        self.assertIs(bundle.vad_analyzer, bundle.euphon.vad)
 
     def test_duplex_profiles_and_single_authority(self):
         c1 = build_turn_bundle(

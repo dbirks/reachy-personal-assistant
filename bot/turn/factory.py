@@ -146,9 +146,17 @@ def _euphon_bundle(config: Any, cls: Any) -> TurnBundle:
     if model_path is not None:
         kwargs["model_path"] = model_path
     engine = cls(**kwargs)
+    # Calibrated VAD params (noise tolerance: confidence floor + minimum
+    # volume) keep distant background chatter from triggering speech starts.
+    vad_params = _vad_params(config)
+    try:
+        vad_analyzer = engine.vad_analyzer(params=vad_params)
+    except TypeError:
+        # Fakes/older engines may not accept ``params``; fall back gracefully.
+        vad_analyzer = engine.vad_analyzer()
     return TurnBundle(
         detector="euphon",
-        vad_analyzer=engine.vad_analyzer(),
+        vad_analyzer=vad_analyzer,
         user_turn_strategies=engine.user_turn_strategies(),
         euphon=engine,
         post_output_processors=[engine.agent_audio()],
