@@ -14,6 +14,7 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     LLMContextFrame,
     LLMRunFrame,
+    StartFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
@@ -172,6 +173,7 @@ class NaturalPauseResultInjector(FrameProcessor):
         self.callback = callback or on_results or result_callback
         self._user_speaking = False
         self._bot_speaking = False
+        self._started = False
         self._delivery_lock = asyncio.Lock()
         set_callback = getattr(job_manager, "set_on_job_finished", None)
         if callable(set_callback):
@@ -195,12 +197,25 @@ class NaturalPauseResultInjector(FrameProcessor):
 
     async def notify_job_finished(self, job: BackgroundJob | None = None) -> None:
         """Deliver now when quiet, or leave the result for the next pause."""
+        if not self._started:
+            # The pipeline has not started (or this processor is not linked
+            # yet), so there is no task manager to push frames through. Leave
+            # the result in the manager queue; the next natural pause delivers
+            # it.
+            return
         if self._user_speaking or self._bot_speaking:
             return
         await self._inject_ready_results()
 
     async def process_frame(self, frame: Any, direction: FrameDirection) -> None:
-        """Update speaking state and trigger delivery at a true pause."""
+        """Forward frames, update speaking state, and deliver at a true pause.
+
+        The base ``process_frame`` only handles lifecycle bookkeeping, so this
+        processor must forward every frame itself; swallowing frames here (for
+        example ``StartFrame``) stalls the whole pipeline.
+        """
+        if isinstance(frame, StartFrame):
+            self._started = True
         if isinstance(frame, UserStartedSpeakingFrame):
             self.user_speaking = True
         elif isinstance(frame, UserStoppedSpeakingFrame):
@@ -213,6 +228,7 @@ class NaturalPauseResultInjector(FrameProcessor):
         if isinstance(frame, LLMContextFrame):
             self.context = frame.context
         await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
         if isinstance(frame, (BotStoppedSpeakingFrame, UserStoppedSpeakingFrame)):
             if not self.user_speaking and not self.bot_speaking:
                 await self._inject_ready_results()
@@ -238,4 +254,8 @@ class NaturalPauseResultInjector(FrameProcessor):
                 if inspect.isawaitable(result):
                     await result
             else:
-                await self.push_frame(LLMRunFrame())
+                # This injector sits downstream of the output transport, so an
+                # LLMRunFrame must travel UPSTREAM to reach the LLM user
+                # aggregator and trigger a reply; pushing it downstream would
+                # send it to the pipeline sink instead.
+                await self.push_frame(LLMRunFrame(), FrameDirection.UPSTREAM)

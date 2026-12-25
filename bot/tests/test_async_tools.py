@@ -13,6 +13,9 @@ import httpx
 
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
+    LLMRunFrame,
+    StartFrame,
+    TextFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
@@ -284,6 +287,17 @@ class FakeLLM:
         }
 
 
+class RecordingInjector(NaturalPauseResultInjector):
+    """Injector that records pushed frames instead of forwarding them."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.pushed_frames: list[tuple] = []
+
+    async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM) -> None:
+        self.pushed_frames.append((frame, direction))
+
+
 class AsyncToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_schema_and_registration_preserve_background_work(self) -> None:
         schema = build_async_tools_schema(include_vision=True)
@@ -349,6 +363,36 @@ class AsyncToolTests(unittest.IsolatedAsyncioTestCase):
         callback.assert_awaited_once()
 
 
+    async def test_process_frame_forwards_start_and_arbitrary_frames_downstream(self) -> None:
+        manager = BackgroundJobManager(runner=make_mock_slow_runner(0))
+        injector = RecordingInjector(manager, enable_direct_mode=True)
+        start = StartFrame()
+        text = TextFrame(text="hello")
+        await injector.process_frame(start, FrameDirection.DOWNSTREAM)
+        await injector.process_frame(text, FrameDirection.DOWNSTREAM)
+        self.assertEqual(
+            injector.pushed_frames,
+            [(start, FrameDirection.DOWNSTREAM), (text, FrameDirection.DOWNSTREAM)],
+        )
+
+    async def test_inject_ready_results_pushes_llm_run_frame_upstream(self) -> None:
+        async def runner(query: str, kind: str) -> str:
+            return "done"
+
+        manager = BackgroundJobManager(runner=runner)
+        job = manager.submit("question")
+        await wait_for_status(job, "completed")
+        injector = RecordingInjector(manager, callback=None, enable_direct_mode=True)
+        await injector.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        await injector.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        runs = [
+            (frame, direction)
+            for frame, direction in injector.pushed_frames
+            if isinstance(frame, LLMRunFrame)
+        ]
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0][1], FrameDirection.UPSTREAM)
+
     async def test_job_finished_delivers_immediately_when_room_is_quiet(self) -> None:
         async def runner(query: str, kind: str) -> str:
             return "Ready now."
@@ -356,9 +400,10 @@ class AsyncToolTests(unittest.IsolatedAsyncioTestCase):
         manager = BackgroundJobManager(runner=runner)
         context = LLMContext()
         callback = AsyncMock()
-        NaturalPauseResultInjector(
+        injector = NaturalPauseResultInjector(
             manager, context=context, callback=callback, enable_direct_mode=True
         )
+        await injector.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
         job = manager.submit("question")
         await wait_for_status(job, "completed")
         async with asyncio.timeout(1):
@@ -366,6 +411,24 @@ class AsyncToolTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.001)
         callback.assert_awaited_once()
         self.assertIn("Ready now.", context.messages[0]["content"])
+
+    async def test_notify_job_finished_is_safe_before_pipeline_starts(self) -> None:
+        async def runner(query: str, kind: str) -> str:
+            return "Ready later."
+
+        manager = BackgroundJobManager(runner=runner)
+        context = LLMContext()
+        callback = AsyncMock()
+        injector = NaturalPauseResultInjector(
+            manager, context=context, callback=callback, enable_direct_mode=True
+        )
+        job = manager.submit("question")
+        await wait_for_status(job, "completed")
+        # Must not raise (no TaskManager yet) and must keep the result queued
+        # for the next natural pause.
+        await injector.notify_job_finished()
+        callback.assert_not_awaited()
+        self.assertEqual(manager.pop_ready_results(), [job])
 
     async def test_job_finished_defers_until_user_stops_speaking(self) -> None:
         async def runner(query: str, kind: str) -> str:
