@@ -21,7 +21,7 @@ def build_llm_extra_body(config: Any) -> dict[str, Any]:
     extra: dict[str, Any] = {}
     reasoning_effort = getattr(config, "reasoning_effort", None)
     enable_thinking = getattr(config, "enable_thinking", None)
-    if reasoning_effort:
+    if reasoning_effort and reasoning_effort != "none":
         extra["reasoning_effort"] = reasoning_effort
     if enable_thinking is not None:
         extra["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
@@ -37,6 +37,7 @@ def create_chat_llm(config: Any, *, api_key: str, base_url: str) -> OpenAILLMSer
         settings=OpenAILLMService.Settings(
             model=config.model,
             temperature=config.temperature,
+            system_instruction=getattr(config, "system_prompt", None),
             extra={"extra_body": extra_body} if extra_body else {},
         ),
     )

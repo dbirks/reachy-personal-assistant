@@ -6,11 +6,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 from evals.turn_harness import (
     SAMPLE_RATE,
+    LocalSmartTurnEvaluator,
+    TwoTrackAudio,
     load_scenarios,
     run_suite,
     save_report,
@@ -69,6 +72,28 @@ class TurnHarnessTests(unittest.TestCase):
         listener_audio = synthesize_scenario_tracks(listener)
         assistant_pcm = np.frombuffer(listener_audio.assistant_pcm, dtype="<i2")
         self.assertTrue(np.any(assistant_pcm != 0))
+
+    def test_smart_turn_sets_sample_rate_before_append_audio(self) -> None:
+        class Analyzer:
+            def __init__(self) -> None:
+                self.sample_rate = None
+                self.chunks = 0
+
+            def set_sample_rate(self, sample_rate: int) -> None:
+                self.sample_rate = sample_rate
+
+            def append_audio(self, chunk: bytes, *, is_speech: bool):
+                if self.sample_rate is None:
+                    raise ZeroDivisionError("sample rate was not initialized")
+                self.chunks += 1
+                return SimpleNamespace(name="INCOMPLETE")
+
+        analyzer = Analyzer()
+        audio = TwoTrackAudio(bytes(640), bytes(640))
+        result = LocalSmartTurnEvaluator(analyzer=analyzer).evaluate(audio)
+        self.assertEqual(analyzer.sample_rate, SAMPLE_RATE)
+        self.assertGreater(analyzer.chunks, 0)
+        self.assertEqual(result.speech_segments, ())
 
     def test_suite_is_deterministic_and_writes_sanitized_reports(self) -> None:
         first = run_suite(SCENARIOS_PATH, detectors=("mock_baseline",))

@@ -51,6 +51,8 @@ TurnTelemetryProcessor = None
 BackchannelReactionProcessor = None
 BackgroundJobManager = None
 make_openai_backend_runner = None
+make_mock_slow_runner = None
+build_async_tools_schema = None
 register_async_tools = None
 NaturalPauseResultInjector = None
 
@@ -97,6 +99,20 @@ def _project_modules(module: str) -> tuple[str, ...]:
 def _settings(cls: Any, **values: Any) -> Any:
     settings_type = getattr(cls, "Settings", None)
     return settings_type(**values) if settings_type is not None else values
+
+
+def _supported_kwargs(func: Any, values: dict[str, Any]) -> dict[str, Any]:
+    """Keep options supported by older optional tool integrations."""
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return values
+    if any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    ):
+        return values
+    return {key: value for key, value in values.items() if key in parameters}
 
 
 def build_stt(config: Any, *, api_key: str, base_url: str) -> Any:
@@ -292,9 +308,32 @@ def build_pipeline(
             else []
         )
 
-    context = LLMContext(
-        [{"role": "system", "content": config.llm.system_prompt}]
+    tools_cfg = getattr(config, "tools", None)
+    tools_enabled = bool(getattr(tools_cfg, "enabled", False))
+    supports_register = callable(getattr(llm, "register_function", None))
+    async_tools_active = (
+        config.llm.provider == "openai"
+        and (enable_async_tools or job_manager is not None or tools_enabled)
+        and supports_register
     )
+    tools_schema = None
+    if async_tools_active:
+        include_vision = bool(
+            getattr(getattr(config, "robot", None), "camera_enabled", False)
+        )
+        tools_schema = _load(
+            "build_async_tools_schema", "tools.async_tools", "bot.tools.async_tools"
+        )(include_vision=include_vision)
+    if config.llm.provider == "openai":
+        context_kwargs: dict[str, Any] = {"messages": []}
+        if tools_schema is not None:
+            context_kwargs["tools"] = tools_schema
+        context = LLMContext(**context_kwargs)
+    else:
+        # The deterministic mock consumes the initial system message directly.
+        context = LLMContext(
+            [{"role": "system", "content": config.llm.system_prompt}]
+        )
     user_params = LLMUserAggregatorParams(
         vad_analyzer=vad, user_turn_strategies=turn_strategies
     )
@@ -314,25 +353,44 @@ def build_pipeline(
     if collector is not None:
         collector.profile = getattr(config.turn, "detector", "default")
 
-    async_tools_active = (
-        (enable_async_tools or job_manager is not None)
-        and config.llm.provider == "openai"
-    )
     if async_tools_active and job_manager is None:
-        if resolve_key is None or resolve_url is None:
-            resolve_key = _config_resolver("resolve_api_key")
-            resolve_url = _config_resolver("resolve_base_url")
-        backend_runner = _load(
-            "make_openai_backend_runner",
-            "tools.job_manager",
-            "bot.tools.job_manager",
-        )(
-            base_url=resolve_url(getattr(config.llm, "base_url", None), env),
-            api_key=resolve_key(
-                getattr(config.llm, "api_key_env", "OPENAI_API_KEY"), env
-            ),
-            model=config.llm.model,
-        )
+        backend_provider = getattr(tools_cfg, "backend_provider", "openai")
+        if backend_provider == "mock":
+            backend_runner = _load(
+                "make_mock_slow_runner", "tools.job_manager", "bot.tools.job_manager"
+            )()
+        else:
+            if resolve_key is None or resolve_url is None:
+                resolve_key = _config_resolver("resolve_api_key")
+                resolve_url = _config_resolver("resolve_base_url")
+            backend_url = resolve_url(
+                getattr(tools_cfg, "backend_base_url", None)
+                or getattr(config.llm, "base_url", None),
+                env,
+            )
+            backend_key = resolve_key(
+                getattr(tools_cfg, "backend_api_key_env", "OPENAI_API_KEY"), env
+            )
+            runner_factory = _load(
+                "make_openai_backend_runner",
+                "tools.job_manager",
+                "bot.tools.job_manager",
+            )
+            runner_kwargs = {
+                "base_url": backend_url,
+                "api_key": backend_key,
+                "model": getattr(tools_cfg, "backend_model", config.llm.model),
+                "reasoning_effort": getattr(
+                    tools_cfg, "backend_reasoning_effort", "medium"
+                ),
+                "enable_web_search": getattr(tools_cfg, "enable_web_search", True),
+                "timeout_s": getattr(tools_cfg, "timeout_s", 45.0),
+            }
+            # Wave 4's runner gained web-search options after the first tools
+            # implementation; retain compatibility with either signature.
+            backend_runner = runner_factory(
+                **_supported_kwargs(runner_factory, runner_kwargs)
+            )
         job_manager = _load(
             "BackgroundJobManager", "tools.job_manager", "bot.tools.job_manager"
         )(runner=backend_runner)
@@ -463,4 +521,13 @@ async def run_built_pipeline(built: BuiltPipeline) -> None:
         await built.runner.add_workers(*workers)
         await built.runner.run()
     finally:
-        _export_telemetry(built)
+        try:
+            job_manager = getattr(built, "job_manager", None)
+            if job_manager is not None:
+                cancel_all = getattr(job_manager, "cancel_all", None)
+                if cancel_all is not None:
+                    result = cancel_all()
+                    if inspect.isawaitable(result):
+                        await result
+        finally:
+            _export_telemetry(built)

@@ -6,10 +6,12 @@ import os
 import subprocess
 import sys
 import unittest
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.transports.base_transport import BaseTransport, TransportParams
@@ -208,6 +210,7 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_async_tools_wire_only_for_openai_llm(self):
         self.config.llm.provider = "openai"
+        self.llm.register_function = Mock()
         manager = object()
         register = Mock()
         injector = Mock(return_value=MarkerProcessor("injector"))
@@ -228,6 +231,49 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             mock_built = self.build(enable_async_tools=True)
         mock_register.assert_not_called()
         self.assertIsNone(mock_built.job_manager)
+
+    async def test_tools_config_auto_wires_schema_injector_and_cleanup(self):
+        self.config.llm.provider = "openai"
+        self.llm.register_function = Mock()
+        self.config.tools.enabled = True
+        self.config.tools.backend_provider = "mock"
+        self.config.robot.camera_enabled = True
+        manager = SimpleNamespace(cancel_all=AsyncMock())
+        runner = object()
+        manager_cls = Mock(return_value=manager)
+        runner_factory = Mock(return_value=runner)
+        register = Mock()
+        injector = Mock(return_value=MarkerProcessor("injector"))
+        with (
+            patch.object(factory, "BackgroundJobManager", manager_cls),
+            patch.object(factory, "make_mock_slow_runner", runner_factory),
+            patch.object(factory, "register_async_tools", register),
+            patch.object(factory, "NaturalPauseResultInjector", injector),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            built = self.build()
+
+        manager_cls.assert_called_once_with(runner=runner)
+        runner_factory.assert_called_once_with()
+        self.assertIs(built.job_manager, manager)
+        self.assertIsInstance(built.context.tools, ToolsSchema)
+        self.assertEqual(built.context.messages, [])
+        self.assertIn("describe_camera_view", {
+            tool.name for tool in built.context.tools.standard_tools
+        })
+        register.assert_called_once_with(self.llm, manager)
+        injector.assert_called_once_with(manager, context=built.context)
+        self.assertIn(built.result_injector, self.processor_sequence(built))
+        self.assertFalse([
+            warning for warning in caught
+            if issubclass(warning.category, DeprecationWarning)
+            and "LLMContext" in str(warning.message)
+        ])
+
+        built.runner = SimpleNamespace(add_workers=AsyncMock(), run=AsyncMock())
+        await factory.run_built_pipeline(built)
+        manager.cancel_all.assert_awaited_once()
 
     async def test_whisker_server_attaches_observer(self):
         self.config.debug.enable_whisker = True

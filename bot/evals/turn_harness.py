@@ -505,6 +505,7 @@ class EuphonVADREvaluator:
 
 async def _smart_turn_detection(analyzer: Any, audio: TwoTrackAudio) -> DetectionResult:
     """Replay 20 ms chunks through a Smart Turn analyzer."""
+    analyzer.set_sample_rate(audio.sample_rate)
     baseline = _energy_result(audio)
     endpoints: list[int] = []
     chunk_size = round(audio.sample_rate * 0.020) * 2
