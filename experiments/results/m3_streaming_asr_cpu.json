@@ -1,0 +1,977 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-25T19:35:24.874990+00:00",
+  "environment": {
+    "cpu": "Intel(R) Core(TM) Ultra 7 165H",
+    "platform": "Linux-7.3.8-arch1-1-x86_64-with-glibc2.44",
+    "python": "3.13.3",
+    "logical_cpus": 22
+  },
+  "configuration": {
+    "sample_rate_hz": 16000,
+    "block_ms": 100,
+    "update_interval_s": 0.1,
+    "conditions": [
+      {
+        "name": "clean",
+        "snr_db": null
+      },
+      {
+        "name": "kids_home",
+        "snr_db": 10.0
+      },
+      {
+        "name": "conference_babble",
+        "snr_db": 5.0
+      }
+    ],
+    "clips": [
+      {
+        "id": "greeting",
+        "source": "Voice_A_greeting.wav",
+        "duration_s": 3.36
+      },
+      {
+        "id": "casual_answer",
+        "source": "Voice_A_casual_answer.wav",
+        "duration_s": 4.96
+      },
+      {
+        "id": "empathetic",
+        "source": "Voice_A_empathetic.wav",
+        "duration_s": 4.4
+      }
+    ],
+    "local_models": [
+      "tiny",
+      "base"
+    ],
+    "local_models_requested": true,
+    "remote_models": [
+      "nemotron-3-5-asr-0-6b",
+      "qwen3-asr-1-7b",
+      "kitten-asr-medium"
+    ],
+    "remote_configured": true
+  },
+  "measurements": [
+    {
+      "clip_id": "greeting",
+      "condition": "clean",
+      "duration_s": 3.36,
+      "ttfp_ms": 157.13175499695353,
+      "final_latency_ms": 10.97771899367217,
+      "rtf": 0.397715008628958,
+      "wer": 0.15384615384615385,
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "architecture": "TINY_STREAMING",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "kids_home",
+      "duration_s": 3.36,
+      "ttfp_ms": 92.84933199523948,
+      "final_latency_ms": 131.16541600902565,
+      "rtf": 0.3266215505954322,
+      "wer": 0.23076923076923078,
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "architecture": "TINY_STREAMING",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "conference_babble",
+      "duration_s": 3.36,
+      "ttfp_ms": 100.7788540009642,
+      "final_latency_ms": 103.84311900998,
+      "rtf": 0.3023450511916183,
+      "wer": 0.23076923076923078,
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "architecture": "TINY_STREAMING",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "clean",
+      "duration_s": 4.96,
+      "ttfp_ms": 68.34046299627516,
+      "final_latency_ms": 12.609172990778461,
+      "rtf": 0.3697872030223211,
+      "wer": 0.0625,
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "architecture": "TINY_STREAMING",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "kids_home",
+      "duration_s": 4.96,
+      "ttfp_ms": 95.27610200166237,
+      "final_latency_ms": 111.12457599665504,
+      "rtf": 0.41940117076416256,
+      "wer": 0.0625,
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "architecture": "TINY_STREAMING",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "conference_babble",
+      "duration_s": 4.96,
+      "ttfp_ms": 144.06551299907733,
+      "final_latency_ms": 122.93054100882728,
+      "rtf": 0.46193311572712825,
+      "wer": 0.0625,
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "architecture": "TINY_STREAMING",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "clean",
+      "duration_s": 4.4,
+      "ttfp_ms": 166.80184401047882,
+      "final_latency_ms": 33.45401100523304,
+      "rtf": 0.3363308475011515,
+      "wer": 0.07142857142857142,
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "architecture": "TINY_STREAMING",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "kids_home",
+      "duration_s": 4.4,
+      "ttfp_ms": 112.89783199026715,
+      "final_latency_ms": 21.6893640026683,
+      "rtf": 0.47491287750083505,
+      "wer": 0.07142857142857142,
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "architecture": "TINY_STREAMING",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "conference_babble",
+      "duration_s": 4.4,
+      "ttfp_ms": 123.63348300277721,
+      "final_latency_ms": 110.75045399775263,
+      "rtf": 0.4040009052253233,
+      "wer": 0.07142857142857142,
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "architecture": "TINY_STREAMING",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "clean",
+      "duration_s": 3.36,
+      "ttfp_ms": 62.376588000915945,
+      "final_latency_ms": 12.156259006587788,
+      "rtf": 0.31896912023945506,
+      "wer": 0.23076923076923078,
+      "model": "base",
+      "backend": "moonshine_local",
+      "architecture": "BASE",
+      "fallback": true
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "kids_home",
+      "duration_s": 3.36,
+      "ttfp_ms": 72.13081899681129,
+      "final_latency_ms": 257.5326960068196,
+      "rtf": 0.4042819508954597,
+      "wer": 0.15384615384615385,
+      "model": "base",
+      "backend": "moonshine_local",
+      "architecture": "BASE",
+      "fallback": true
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "conference_babble",
+      "duration_s": 3.36,
+      "ttfp_ms": 91.60167700611055,
+      "final_latency_ms": 269.02541299932636,
+      "rtf": 0.4069038184536025,
+      "wer": 0.23076923076923078,
+      "model": "base",
+      "backend": "moonshine_local",
+      "architecture": "BASE",
+      "fallback": true
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "clean",
+      "duration_s": 4.96,
+      "ttfp_ms": 83.78672700200696,
+      "final_latency_ms": 13.193430000683293,
+      "rtf": 0.6358321256049103,
+      "wer": 0.0625,
+      "model": "base",
+      "backend": "moonshine_local",
+      "architecture": "BASE",
+      "fallback": true
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "kids_home",
+      "duration_s": 4.96,
+      "ttfp_ms": 85.6584080029279,
+      "final_latency_ms": 11.433071995270438,
+      "rtf": 0.6711478213718135,
+      "wer": 0.0625,
+      "model": "base",
+      "backend": "moonshine_local",
+      "architecture": "BASE",
+      "fallback": true
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "conference_babble",
+      "duration_s": 4.96,
+      "ttfp_ms": 80.42026600742247,
+      "final_latency_ms": 734.2979569948511,
+      "rtf": 0.8526419213716684,
+      "wer": 0.125,
+      "model": "base",
+      "backend": "moonshine_local",
+      "architecture": "BASE",
+      "fallback": true
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "clean",
+      "duration_s": 4.4,
+      "ttfp_ms": 93.23720399697777,
+      "final_latency_ms": 21.89715500571765,
+      "rtf": 0.4110032163655639,
+      "wer": 0.07142857142857142,
+      "model": "base",
+      "backend": "moonshine_local",
+      "architecture": "BASE",
+      "fallback": true
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "kids_home",
+      "duration_s": 4.4,
+      "ttfp_ms": 218.2699010008946,
+      "final_latency_ms": 13.738968991674483,
+      "rtf": 0.3658443279544537,
+      "wer": 0.07142857142857142,
+      "model": "base",
+      "backend": "moonshine_local",
+      "architecture": "BASE",
+      "fallback": true
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "conference_babble",
+      "duration_s": 4.4,
+      "ttfp_ms": 90.75477300211787,
+      "final_latency_ms": 354.20972600695677,
+      "rtf": 0.5566415356820057,
+      "wer": 0.07142857142857142,
+      "model": "base",
+      "backend": "moonshine_local",
+      "architecture": "BASE",
+      "fallback": true
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "clean",
+      "duration_s": 3.36,
+      "ttfp_ms": null,
+      "final_latency_ms": 572.1846730011748,
+      "rtf": 0.17029305744082585,
+      "wer": 0.23076923076923078,
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "architecture": "nemotron-3-5-asr-0-6b",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "kids_home",
+      "duration_s": 3.36,
+      "ttfp_ms": null,
+      "final_latency_ms": 334.17190799082164,
+      "rtf": 0.09945592499726835,
+      "wer": 0.23076923076923078,
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "architecture": "nemotron-3-5-asr-0-6b",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "conference_babble",
+      "duration_s": 3.36,
+      "ttfp_ms": null,
+      "final_latency_ms": 316.1698969925055,
+      "rtf": 0.09409818362872188,
+      "wer": 0.23076923076923078,
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "architecture": "nemotron-3-5-asr-0-6b",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "clean",
+      "duration_s": 4.96,
+      "ttfp_ms": null,
+      "final_latency_ms": 479.3111220060382,
+      "rtf": 0.09663530685605609,
+      "wer": 0.125,
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "architecture": "nemotron-3-5-asr-0-6b",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "kids_home",
+      "duration_s": 4.96,
+      "ttfp_ms": null,
+      "final_latency_ms": 492.2783869988052,
+      "rtf": 0.09924967479814621,
+      "wer": 0.125,
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "architecture": "nemotron-3-5-asr-0-6b",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "conference_babble",
+      "duration_s": 4.96,
+      "ttfp_ms": null,
+      "final_latency_ms": 503.9105779869715,
+      "rtf": 0.10159487459414747,
+      "wer": 0.125,
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "architecture": "nemotron-3-5-asr-0-6b",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "clean",
+      "duration_s": 4.4,
+      "ttfp_ms": null,
+      "final_latency_ms": 436.47979499655776,
+      "rtf": 0.09919995340830857,
+      "wer": 0.07142857142857142,
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "architecture": "nemotron-3-5-asr-0-6b",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "kids_home",
+      "duration_s": 4.4,
+      "ttfp_ms": null,
+      "final_latency_ms": 439.45208498917054,
+      "rtf": 0.09987547386117511,
+      "wer": 0.07142857142857142,
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "architecture": "nemotron-3-5-asr-0-6b",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "conference_babble",
+      "duration_s": 4.4,
+      "ttfp_ms": null,
+      "final_latency_ms": 413.2505939924158,
+      "rtf": 0.09392058954373086,
+      "wer": 0.07142857142857142,
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "architecture": "nemotron-3-5-asr-0-6b",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "clean",
+      "duration_s": 3.36,
+      "ttfp_ms": null,
+      "final_latency_ms": 674.3645390088204,
+      "rtf": 0.20070373184786322,
+      "wer": 0.15384615384615385,
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "architecture": "qwen3-asr-1-7b",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "kids_home",
+      "duration_s": 3.36,
+      "ttfp_ms": null,
+      "final_latency_ms": 446.26178200996947,
+      "rtf": 0.13281600655058615,
+      "wer": 0.15384615384615385,
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "architecture": "qwen3-asr-1-7b",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "conference_babble",
+      "duration_s": 3.36,
+      "ttfp_ms": null,
+      "final_latency_ms": 454.13734499015845,
+      "rtf": 0.13515992410421382,
+      "wer": 0.15384615384615385,
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "architecture": "qwen3-asr-1-7b",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "clean",
+      "duration_s": 4.96,
+      "ttfp_ms": null,
+      "final_latency_ms": 542.4889369896846,
+      "rtf": 0.10937276955437189,
+      "wer": 0.0625,
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "architecture": "qwen3-asr-1-7b",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "kids_home",
+      "duration_s": 4.96,
+      "ttfp_ms": null,
+      "final_latency_ms": 583.2694560085656,
+      "rtf": 0.11759464838882372,
+      "wer": 0.0625,
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "architecture": "qwen3-asr-1-7b",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "conference_babble",
+      "duration_s": 4.96,
+      "ttfp_ms": null,
+      "final_latency_ms": 564.5175839890726,
+      "rtf": 0.11381402903005496,
+      "wer": 0.0625,
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "architecture": "qwen3-asr-1-7b",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "clean",
+      "duration_s": 4.4,
+      "ttfp_ms": null,
+      "final_latency_ms": 531.3169129949529,
+      "rtf": 0.12075384386248927,
+      "wer": 0.07142857142857142,
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "architecture": "qwen3-asr-1-7b",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "kids_home",
+      "duration_s": 4.4,
+      "ttfp_ms": null,
+      "final_latency_ms": 538.6143420037115,
+      "rtf": 0.12241235045538897,
+      "wer": 0.0,
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "architecture": "qwen3-asr-1-7b",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "conference_babble",
+      "duration_s": 4.4,
+      "ttfp_ms": null,
+      "final_latency_ms": 552.8821460029576,
+      "rtf": 0.12565503318249036,
+      "wer": 0.0,
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "architecture": "qwen3-asr-1-7b",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "clean",
+      "duration_s": 3.36,
+      "ttfp_ms": null,
+      "final_latency_ms": 1054.2481430020416,
+      "rtf": 0.31376432827441714,
+      "wer": 0.23076923076923078,
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "architecture": "kitten-asr-medium",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "kids_home",
+      "duration_s": 3.36,
+      "ttfp_ms": null,
+      "final_latency_ms": 709.3866060022265,
+      "rtf": 0.21112696607209122,
+      "wer": 0.23076923076923078,
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "architecture": "kitten-asr-medium",
+      "fallback": false
+    },
+    {
+      "clip_id": "greeting",
+      "condition": "conference_babble",
+      "duration_s": 3.36,
+      "ttfp_ms": null,
+      "final_latency_ms": 605.8808670059079,
+      "rtf": 0.1803216866089012,
+      "wer": 0.23076923076923078,
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "architecture": "kitten-asr-medium",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "clean",
+      "duration_s": 4.96,
+      "ttfp_ms": null,
+      "final_latency_ms": 795.7353120000334,
+      "rtf": 0.16043050645161966,
+      "wer": 0.125,
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "architecture": "kitten-asr-medium",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "kids_home",
+      "duration_s": 4.96,
+      "ttfp_ms": null,
+      "final_latency_ms": 792.0434120023856,
+      "rtf": 0.1596861717746745,
+      "wer": 0.0625,
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "architecture": "kitten-asr-medium",
+      "fallback": false
+    },
+    {
+      "clip_id": "casual_answer",
+      "condition": "conference_babble",
+      "duration_s": 4.96,
+      "ttfp_ms": null,
+      "final_latency_ms": 771.8173320026835,
+      "rtf": 0.15560833306505717,
+      "wer": 0.0625,
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "architecture": "kitten-asr-medium",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "clean",
+      "duration_s": 4.4,
+      "ttfp_ms": null,
+      "final_latency_ms": 954.3728139979066,
+      "rtf": 0.2169029122722515,
+      "wer": 0.0,
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "architecture": "kitten-asr-medium",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "kids_home",
+      "duration_s": 4.4,
+      "ttfp_ms": null,
+      "final_latency_ms": 947.3301849939162,
+      "rtf": 0.21530231477134457,
+      "wer": 0.0,
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "architecture": "kitten-asr-medium",
+      "fallback": false
+    },
+    {
+      "clip_id": "empathetic",
+      "condition": "conference_babble",
+      "duration_s": 4.4,
+      "ttfp_ms": null,
+      "final_latency_ms": 942.4243359972024,
+      "rtf": 0.21418734909027326,
+      "wer": 0.0,
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "architecture": "kitten-asr-medium",
+      "fallback": false
+    }
+  ],
+  "summary": [
+    {
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "condition": "clean",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": 130.7580206679025,
+        "p50": 157.13175499695353,
+        "p95": 165.8348351091263
+      },
+      "final_latency_ms": {
+        "mean": 19.013634329894558,
+        "p50": 12.609172990778461,
+        "p95": 31.36952720378758
+      },
+      "rtf": {
+        "mean": 0.3679443530508102
+      },
+      "wer": {
+        "mean": 0.09592490842490842
+      }
+    },
+    {
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "condition": "kids_home",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": 100.34108866238967,
+        "p50": 95.27610200166237,
+        "p95": 111.13565899140667
+      },
+      "final_latency_ms": {
+        "mean": 87.99311866944966,
+        "p50": 111.12457599665504,
+        "p95": 129.1613320077886
+      },
+      "rtf": {
+        "mean": 0.4069785329534766
+      },
+      "wer": {
+        "mean": 0.12156593406593408
+      }
+    },
+    {
+      "model": "tiny",
+      "backend": "moonshine_local",
+      "condition": "conference_babble",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": 122.82595000093959,
+        "p50": 123.63348300277721,
+        "p95": 142.02230999944732
+      },
+      "final_latency_ms": {
+        "mean": 112.50803800551996,
+        "p50": 110.75045399775263,
+        "p95": 121.71253230771981
+      },
+      "rtf": {
+        "mean": 0.3894263573813566
+      },
+      "wer": {
+        "mean": 0.12156593406593408
+      }
+    },
+    {
+      "model": "base",
+      "backend": "moonshine_local",
+      "condition": "clean",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": 79.80017299996689,
+        "p50": 83.78672700200696,
+        "p95": 92.29215629748069
+      },
+      "final_latency_ms": {
+        "mean": 15.748948004329577,
+        "p50": 13.193430000683293,
+        "p95": 21.02678250521421
+      },
+      "rtf": {
+        "mean": 0.4552681540699764
+      },
+      "wer": {
+        "mean": 0.12156593406593408
+      }
+    },
+    {
+      "model": "base",
+      "backend": "moonshine_local",
+      "condition": "kids_home",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": 125.35304266687793,
+        "p50": 85.6584080029279,
+        "p95": 205.0087517010979
+      },
+      "final_latency_ms": {
+        "mean": 94.23491233125485,
+        "p50": 13.738968991674483,
+        "p95": 233.15332330530507
+      },
+      "rtf": {
+        "mean": 0.480424700073909
+      },
+      "wer": {
+        "mean": 0.09592490842490842
+      }
+    },
+    {
+      "model": "base",
+      "backend": "moonshine_local",
+      "condition": "conference_babble",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": 87.59223867188363,
+        "p50": 90.75477300211787,
+        "p95": 91.51698660571128
+      },
+      "final_latency_ms": {
+        "mean": 452.51103200037807,
+        "p50": 354.20972600695677,
+        "p95": 696.2891338960616
+      },
+      "rtf": {
+        "mean": 0.6053957585024256
+      },
+      "wer": {
+        "mean": 0.14239926739926742
+      }
+    },
+    {
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "condition": "clean",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "final_latency_ms": {
+        "mean": 495.9918633345903,
+        "p50": 479.3111220060382,
+        "p95": 562.8973179016612
+      },
+      "rtf": {
+        "mean": 0.12204277256839684
+      },
+      "wer": {
+        "mean": 0.14239926739926742
+      }
+    },
+    {
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "condition": "kids_home",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "final_latency_ms": {
+        "mean": 421.96745999293245,
+        "p50": 439.45208498917054,
+        "p95": 486.99575679784175
+      },
+      "rtf": {
+        "mean": 0.09952702455219657
+      },
+      "wer": {
+        "mean": 0.14239926739926742
+      }
+    },
+    {
+      "model": "nemotron-3-5-asr-0-6b",
+      "backend": "openai_http",
+      "condition": "conference_babble",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "final_latency_ms": {
+        "mean": 411.11035632396425,
+        "p50": 413.2505939924158,
+        "p95": 494.8445795875159
+      },
+      "rtf": {
+        "mean": 0.09653788258886674
+      },
+      "wer": {
+        "mean": 0.14239926739926742
+      }
+    },
+    {
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "condition": "clean",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "final_latency_ms": {
+        "mean": 582.7234629978193,
+        "p50": 542.4889369896846,
+        "p95": 661.1769788069067
+      },
+      "rtf": {
+        "mean": 0.14361011508824148
+      },
+      "wer": {
+        "mean": 0.09592490842490842
+      }
+    },
+    {
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "condition": "kids_home",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "final_latency_ms": {
+        "mean": 522.7151933407489,
+        "p50": 538.6143420037115,
+        "p95": 578.8039446080802
+      },
+      "rtf": {
+        "mean": 0.12427433513159962
+      },
+      "wer": {
+        "mean": 0.07211538461538462
+      }
+    },
+    {
+      "model": "qwen3-asr-1-7b",
+      "backend": "openai_http",
+      "condition": "conference_babble",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "final_latency_ms": {
+        "mean": 523.8456916607296,
+        "p50": 552.8821460029576,
+        "p95": 563.3540401904611
+      },
+      "rtf": {
+        "mean": 0.12487632877225303
+      },
+      "wer": {
+        "mean": 0.07211538461538462
+      }
+    },
+    {
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "condition": "clean",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "final_latency_ms": {
+        "mean": 934.7854229999939,
+        "p50": 954.3728139979066,
+        "p95": 1044.2606101016281
+      },
+      "rtf": {
+        "mean": 0.2303659156660961
+      },
+      "wer": {
+        "mean": 0.1185897435897436
+      }
+    },
+    {
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "condition": "kids_home",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "final_latency_ms": {
+        "mean": 816.2534009995094,
+        "p50": 792.0434120023856,
+        "p95": 931.8015076947631
+      },
+      "rtf": {
+        "mean": 0.19537181753937008
+      },
+      "wer": {
+        "mean": 0.09775641025641026
+      }
+    },
+    {
+      "model": "kitten-asr-medium",
+      "backend": "openai_http",
+      "condition": "conference_babble",
+      "samples": 3,
+      "ttfp_ms": {
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "final_latency_ms": {
+        "mean": 773.3741783352647,
+        "p50": 771.8173320026835,
+        "p95": 925.3636355977505
+      },
+      "rtf": {
+        "mean": 0.18337245625474385
+      },
+      "wer": {
+        "mean": 0.09775641025641026
+      }
+    }
+  ],
+  "errors": []
+}
