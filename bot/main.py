@@ -213,7 +213,7 @@ async def run_reachy(config: Any, runner_args: RunnerArguments | None = None) ->
             pipewire_media = pipewire_cls(
                 sample_rate=16000,
                 echo_duck_gain=0.0,
-                echo_tail_ms=300.0,
+                echo_tail_ms=500.0,
             )
             media: Any = pipewire_media
         else:

@@ -122,8 +122,9 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertTrue(rb.tools.enabled)
 
         cf = cfg.load_config(profile="conference", environ={})
-        # Same fast speech stack as local_fast / robot.
-        self.assertEqual(cf.stt, lf.stt)
+        # Conference swaps in the far-field qwen3-asr STT; TTS/LLM stay on
+        # the fast stack shared with local_fast.
+        self.assertEqual(cf.stt.model, "qwen3-asr-1-7b")
         self.assertEqual(cf.tts, lf.tts)
         self.assertEqual(cf.llm, lf.llm)
         self.assertEqual(cf.turn.detector, "euphon")
@@ -234,6 +235,20 @@ class TestEnvOverrides(unittest.TestCase):
             cfg.load_config(
                 profile="mock", environ={"BOT_SPOKEN_BACKCHANNEL": "maybe"}
             )
+
+    def test_mute_while_speaking_env_override(self):
+        loaded = cfg.load_config(profile="mock", environ={})
+        self.assertFalse(loaded.turn.mute_while_speaking)
+
+        loaded = cfg.load_config(
+            profile="mock", environ={"BOT_MUTE_WHILE_SPEAKING": "1"}
+        )
+        self.assertTrue(loaded.turn.mute_while_speaking)
+
+        loaded = cfg.load_config(
+            profile="mock", environ={"BOT_MUTE_WHILE_SPEAKING": "0"}
+        )
+        self.assertFalse(loaded.turn.mute_while_speaking)
 
     def test_reachy_and_whisker_overrides(self):
         env = {

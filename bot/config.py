@@ -132,6 +132,9 @@ class TurnConfig(_BaseConfig):
     spoken_backchannel: bool = False
     thinking_filler_enabled: bool = False
     thinking_delay_ms: float = 750.0
+    #: Mute the user-input side while the bot is speaking (Pipecat's
+    #: AlwaysUserMuteStrategy) to suppress speaker echo / self-interruption.
+    mute_while_speaking: bool = False
 
 
 class AttentionConfig(_BaseConfig):
@@ -293,6 +296,9 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
     )
     cfg.turn.thinking_filler_enabled = _bool_override(
         environ, "BOT_THINKING_FILLER", cfg.turn.thinking_filler_enabled
+    )
+    cfg.turn.mute_while_speaking = _bool_override(
+        environ, "BOT_MUTE_WHILE_SPEAKING", cfg.turn.mute_while_speaking
     )
     if (v := _env_value(environ, "BOT_VAD_MIN_VOLUME")) is not None:
         cfg.turn.vad_min_volume = float(v)

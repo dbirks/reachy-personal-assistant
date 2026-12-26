@@ -48,6 +48,7 @@ DuplexTurnNanoTurnAnalyzer = None
 WhiskerServer = None
 resolve_api_key = None
 resolve_base_url = None
+AlwaysUserMuteStrategy = None
 build_turn_bundle = None
 TurnTelemetryProcessor = None
 BackchannelReactionProcessor = None
@@ -574,9 +575,18 @@ def build_pipeline(
             [{"role": "system", "content": config.llm.system_prompt}]
         )
     attention_gate = _make_attention_gate(config)
-    user_params = LLMUserAggregatorParams(
-        vad_analyzer=vad, user_turn_strategies=turn_strategies
-    )
+    # Pipecat's default EmptyUserTurnConfig re-prompts the LLM whenever a
+    # stray VAD blip yields an empty user turn, which loops forever on
+    # residual TTS/echo tails.  Disable that recovery entirely.
+    user_params_kwargs: dict[str, Any] = {
+        "vad_analyzer": vad,
+        "user_turn_strategies": turn_strategies,
+        "empty_user_turn": None,
+    }
+    if bool(getattr(config.turn, "mute_while_speaking", False)):
+        strategy_cls = _load("AlwaysUserMuteStrategy", "pipecat.turns.user_mute")
+        user_params_kwargs["user_mute_strategies"] = [strategy_cls()]
+    user_params = LLMUserAggregatorParams(**user_params_kwargs)
     context_aggregator = LLMContextAggregatorPair(
         context,
         user_params=user_params,

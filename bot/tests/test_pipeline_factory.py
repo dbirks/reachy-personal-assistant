@@ -196,6 +196,24 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(user._params.user_turn_strategies, self.strategies)
         self.assertFalse(hasattr(self.transport.params, "vad_analyzer"))
 
+    async def test_empty_user_turn_recovery_disabled_and_mute_toggle(self):
+        from pipecat.turns.user_mute import AlwaysUserMuteStrategy
+
+        # Default: empty-user-turn recovery is disabled, no mute strategies.
+        built = self.build()
+        params = built.context_aggregator.user()._params
+        self.assertIsNone(params.empty_user_turn)
+        self.assertEqual(params.user_mute_strategies, [])
+
+        # mute_while_speaking wires Pipecat's AlwaysUserMuteStrategy.
+        muted_config = self.config.model_copy(deep=True)
+        muted_config.turn.mute_while_speaking = True
+        built = self.build(config=muted_config)
+        params = built.context_aggregator.user()._params
+        self.assertEqual(len(params.user_mute_strategies), 1)
+        self.assertIsInstance(params.user_mute_strategies[0], AlwaysUserMuteStrategy)
+        self.assertIsNone(params.empty_user_turn)
+
     async def test_turn_bundle_post_output_processors_are_preserved(self):
         post_output = MarkerProcessor("duplex")
         bundle = SimpleNamespace(
@@ -619,7 +637,7 @@ class RunReachyPipewireTests(unittest.IsolatedAsyncioTestCase):
             media_backend="no_media",
         )
         pipewire_cls.assert_called_once_with(
-            sample_rate=16000, echo_duck_gain=0.0, echo_tail_ms=300.0
+            sample_rate=16000, echo_duck_gain=0.0, echo_tail_ms=500.0
         )
         transport_cls.assert_called_once()
         self.assertIs(transport_cls.call_args.args[0], media)

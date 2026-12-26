@@ -5,7 +5,7 @@ profile: conference
 transport: reachy_local
 stt:
   provider: openai_http
-  model: nemotron-3-5-asr-0-6b
+  model: qwen3-asr-1-7b
   base_url: null
   sample_rate: 16000
 tts:
