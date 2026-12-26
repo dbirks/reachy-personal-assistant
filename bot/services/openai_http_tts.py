@@ -59,6 +59,7 @@ class OpenAIHttpTTSService(TTSService):
         self._emotion = emotion
         self._strength = strength
         self._text_strength = text_strength
+        self._turn_voice: str | None = None
         self._turn_emotion: str | None = None
         self._turn_level: int | None = None
         self._turn_strength: float | None = None
@@ -77,11 +78,31 @@ class OpenAIHttpTTSService(TTSService):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         if isinstance(frame, (LLMFullResponseStartFrame, InterruptionFrame)):
+            self._turn_voice = None
             self._turn_emotion = None
             self._turn_level = None
             self._turn_strength = None
 
         if type(frame).__name__ == "TTSExpressionFrame":
+            # Flush before changing the overrides so buffered text keeps the
+            # expression that was active when that text arrived.
+            aggregator = getattr(self, "_text_aggregator", None)
+            if aggregator is not None and callable(getattr(aggregator, "flush", None)):
+                remaining = await aggregator.flush()
+                if (
+                    remaining
+                    and hasattr(self, "_handle_aggregated_text")
+                    and hasattr(self, "_aggregated_text_frame")
+                ):
+                    await self._handle_aggregated_text(
+                        self._aggregated_text_frame(remaining)
+                    )
+
+            voice = getattr(frame, "voice", None)
+            if voice in ("default", "reset"):
+                self._turn_voice = None
+            elif voice:
+                self._turn_voice = str(voice)
             self._turn_emotion = getattr(frame, "emotion", None)
             self._turn_level = getattr(frame, "level", None)
             self._turn_strength = getattr(frame, "strength", None)
@@ -127,8 +148,9 @@ class OpenAIHttpTTSService(TTSService):
             "input": text,
             "response_format": "pcm",
         }
-        if self._voice:
-            payload["voice"] = self._voice
+        effective_voice = self._turn_voice or self._voice
+        if effective_voice:
+            payload["voice"] = effective_voice
         if self._speed != 1.0:
             payload["speed"] = self._speed
         if self._stream:
@@ -155,7 +177,7 @@ class OpenAIHttpTTSService(TTSService):
             logger.debug(
                 "TTS request params: model=%s voice=%s stream=%s level=%s emotion=%s strength=%s text_strength=%s",
                 self._model,
-                self._voice,
+                effective_voice,
                 payload.get("stream", False),
                 payload.get("level"),
                 payload.get("emotion"),

@@ -37,6 +37,7 @@ async def collect(agen):
 
 @dataclass
 class TTSExpressionFrame(DataFrame):
+    voice: str | None = None
     emotion: str | None = None
     level: int | None = None
     strength: float | None = None
@@ -206,6 +207,96 @@ class OpenAIHttpTTSTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payloads[0]["speed"], 1.25)
         self.assertNotIn("authorization", headers[0])
 
+    async def test_expression_voice_override_and_default_reset(self):
+        payloads = []
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, content=b"\x00\x00")
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(client.aclose)
+        service = OpenAIHttpTTSService(
+            base_url="http://localhost:8000/v1",
+            api_key="",
+            voice="grace",
+            http_client=client,
+        )
+
+        await service.process_frame(
+            TTSExpressionFrame(voice="james", emotion="angry", level=0),
+            FrameDirection.DOWNSTREAM,
+        )
+        await collect(service.run_tts("first", "voice-1"))
+        self.assertEqual(payloads[-1]["voice"], "james")
+        self.assertEqual(payloads[-1]["emotion"], "angry")
+        self.assertEqual(payloads[-1]["level"], 0)
+
+        await service.process_frame(
+            TTSExpressionFrame(voice="default", emotion=None, level=0),
+            FrameDirection.DOWNSTREAM,
+        )
+        await collect(service.run_tts("second", "voice-2"))
+        self.assertEqual(payloads[-1]["voice"], "grace")
+        self.assertIsNone(service._turn_voice)
+        self.assertNotIn("emotion", payloads[-1])
+        self.assertEqual(payloads[-1]["level"], 0)
+
+    async def test_expression_flushes_buffered_text_before_switch(self):
+        payloads = []
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, content=b"\x00\x00")
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(client.aclose)
+        service = OpenAIHttpTTSService(
+            base_url="http://localhost:8000/v1",
+            api_key="",
+            voice="grace",
+            emotion="happy",
+            level=1,
+            http_client=client,
+        )
+        self.addAsyncCleanup(service._stop_audio_context_task)
+
+        async def fake_push(frame, direction=FrameDirection.DOWNSTREAM):
+            return None
+
+        service.push_frame = fake_push
+        await service.process_frame(
+            LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM
+        )
+        turn_context_id = service._turn_context_id
+        self.assertIsNotNone(turn_context_id)
+        await service.process_frame(
+            LLMTextFrame("before"), FrameDirection.DOWNSTREAM
+        )
+        self.assertEqual(payloads, [])
+
+        await service.process_frame(
+            TTSExpressionFrame(voice="james", emotion="angry", level=0),
+            FrameDirection.DOWNSTREAM,
+        )
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["input"], "before")
+        self.assertEqual(payloads[0]["voice"], "grace")
+        self.assertEqual(payloads[0]["emotion"], "happy")
+        self.assertEqual(payloads[0]["level"], 1)
+        self.assertIn(turn_context_id, service._tts_contexts)
+
+        await service.process_frame(
+            LLMTextFrame("after"), FrameDirection.DOWNSTREAM
+        )
+        await service.process_frame(
+            LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM
+        )
+        self.assertEqual(payloads[1]["input"], "after")
+        self.assertEqual(payloads[1]["voice"], "james")
+        self.assertEqual(payloads[1]["emotion"], "angry")
+        self.assertEqual(payloads[1]["level"], 0)
+
     async def test_settings_are_complete(self):
         client = httpx.AsyncClient(
             transport=httpx.MockTransport(lambda request: httpx.Response(200))
@@ -318,6 +409,7 @@ class OpenAIHttpTTSTests(unittest.IsolatedAsyncioTestCase):
         service = OpenAIHttpTTSService(
             base_url="http://localhost:8000/v1",
             api_key="",
+            voice="grace",
             level=1,
             emotion="happy",
             strength=2.5,
@@ -331,7 +423,9 @@ class OpenAIHttpTTSTests(unittest.IsolatedAsyncioTestCase):
             forwarded.append(frame)
 
         service.push_frame = fake_push
-        expression = TTSExpressionFrame(emotion="excited", level=4, strength=0.0)
+        expression = TTSExpressionFrame(
+            voice="james", emotion="excited", level=4, strength=0.0
+        )
         await service.process_frame(expression, FrameDirection.DOWNSTREAM)
         # TTSService queues downstream DataFrames behind audio contexts. Drain
         # that queue to verify the custom frame is forwarded downstream.
@@ -340,6 +434,7 @@ class OpenAIHttpTTSTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(forwarded[0], expression)
 
         await collect(service.run_tts("first", "turn-1"))
+        self.assertEqual(payloads[-1]["voice"], "james")
         self.assertEqual(payloads[-1]["emotion"], "excited")
         self.assertEqual(payloads[-1]["level"], 4)
         self.assertEqual(payloads[-1]["strength"], 0.0)
@@ -352,6 +447,8 @@ class OpenAIHttpTTSTests(unittest.IsolatedAsyncioTestCase):
 
         await service.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
         await collect(service.run_tts("second", "turn-2"))
+        self.assertEqual(payloads[-1]["voice"], "grace")
+        self.assertIsNone(service._turn_voice)
         self.assertEqual(payloads[-1]["emotion"], "happy")
         self.assertEqual(payloads[-1]["level"], 1)
         self.assertEqual(payloads[-1]["strength"], 2.5)
@@ -370,6 +467,8 @@ class OpenAIHttpTTSTests(unittest.IsolatedAsyncioTestCase):
         await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
         await service._stop_audio_context_task()
         await collect(service.run_tts("third", "turn-3"))
+        self.assertEqual(payloads[-1]["voice"], "grace")
+        self.assertIsNone(service._turn_voice)
         self.assertEqual(payloads[-1]["emotion"], "happy")
         self.assertEqual(payloads[-1]["level"], 1)
         self.assertEqual(payloads[-1]["strength"], 2.5)

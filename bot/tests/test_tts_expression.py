@@ -1,4 +1,4 @@
-"""Offline tests for leading Caesura expression directives."""
+"""Offline tests for mid-turn Caesura expression directives."""
 
 from __future__ import annotations
 
@@ -14,9 +14,12 @@ from pipecat.processors.frame_processor import FrameDirection
 
 from services.tts_expression import (
     CAESURA_EMOTIONS,
+    CAESURA_FEMALE_VOICES,
+    CAESURA_VOICES,
     EXPRESSIVE_TTS_INSTRUCTION,
     TTSExpressionFrame,
     TTSExpressionProcessor,
+    parse_expression_directive,
     parse_expression_tag,
     strip_stage_directions,
 )
@@ -78,9 +81,34 @@ class ExpressionParsingTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertIsNone(parse_expression_tag(body))
 
+    def test_voice_directives_and_reset(self):
+        cases = {
+            "voice=james": (None, None, "james"),
+            "voice:chloe": (None, None, "chloe"),
+            "voice=james, angry": ("angry", None, "james"),
+            "voice=default, calm": (None, 0, "default"),
+            "voice=reset": (None, None, "default"),
+            "grace": None,
+        }
+        for body, expected in cases.items():
+            with self.subTest(body=body):
+                directive = parse_expression_directive(body)
+                if expected is None:
+                    self.assertIsNone(directive)
+                else:
+                    self.assertEqual(
+                        (directive.emotion, directive.level, directive.voice), expected
+                    )
+        self.assertIn("james", CAESURA_VOICES)
+        self.assertEqual(parse_expression_tag("voice=james"), (None, None))
+        self.assertIsNone(parse_expression_directive("voice=notavoice"))
+
     def test_expression_frame_initializes_base_fields(self):
-        frame = TTSExpressionFrame(emotion="happy", level=2)
-        self.assertEqual((frame.emotion, frame.level, frame.strength), ("happy", 2, None))
+        frame = TTSExpressionFrame(emotion="happy", level=2, voice="james")
+        self.assertEqual(
+            (frame.emotion, frame.level, frame.strength, frame.voice),
+            ("happy", 2, None, "james"),
+        )
         self.assertIsNotNone(frame.id)
         self.assertTrue(frame.name.startswith("TTSExpressionFrame"))
 
@@ -93,6 +121,20 @@ class ExpressionParsingTests(unittest.TestCase):
         self.assertIn("inline stage directions", EXPRESSIVE_TTS_INSTRUCTION)
         self.assertIn("everyday contractions", EXPRESSIVE_TTS_INSTRUCTION)
         self.assertIn("Caesura treats ! as .", EXPRESSIVE_TTS_INSTRUCTION)
+        self.assertIn("voice=hannah, angry", EXPRESSIVE_TTS_INSTRUCTION)
+        self.assertIn("voice=chloe, fearful", EXPRESSIVE_TTS_INSTRUCTION)
+        self.assertIn("voice=default", EXPRESSIVE_TTS_INSTRUCTION)
+        self.assertIn("mid-turn", EXPRESSIVE_TTS_INSTRUCTION)
+
+    def test_instruction_uses_female_character_voices_only(self):
+        for voice in ("grace", "emma", "chloe", "hannah"):
+            self.assertIn(voice, EXPRESSIVE_TTS_INSTRUCTION)
+        for voice in ("james", "owen", "ethan", "daniel"):
+            self.assertNotIn(voice, EXPRESSIVE_TTS_INSTRUCTION)
+        self.assertEqual(
+            CAESURA_FEMALE_VOICES,
+            ("grace", "emma", "chloe", "hannah", "sofia", "alina"),
+        )
 
 
 class StageDirectionTests(unittest.TestCase):
@@ -137,6 +179,7 @@ class ExpressionStreamingTests(unittest.IsolatedAsyncioTestCase):
         await processor.process_frame(LLMTextFrame("Hello"), FrameDirection.DOWNSTREAM)
         self.assertEqual(spoken_texts(processor), ["Hello"])
         self.assertEqual(expressions(processor), [])
+        self.assertEqual(processor.get_stats()["untagged_turns"], 1)
         await processor.process_frame(LLMTextFrame(" world"), FrameDirection.DOWNSTREAM)
         self.assertEqual(spoken_texts(processor), ["Hello", " world"])
         await processor.process_frame(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
@@ -182,6 +225,47 @@ class ExpressionStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("".join(spoken_texts(processor)), text)
         self.assertEqual(expressions(processor), [])
 
+    async def test_overlong_bracket_preserves_text_and_resumes_directives(self):
+        processor = CaptureProcessor()
+        long_bracket = "[" + "x" * 60 + "]"
+        await self._turn(
+            processor,
+            [f"Before {long_bracket} After [voice=james] Next"],
+        )
+        self.assertEqual(
+            "".join(spoken_texts(processor)),
+            f"Before {long_bracket} After Next",
+        )
+        self.assertEqual([frame.voice for frame in expressions(processor)], ["james"])
+
+    async def test_newline_flushes_partial_tag_and_resumes_directives(self):
+        processor = CaptureProcessor()
+        await self._turn(
+            processor,
+            ["Before [voice=james\nAfter [voice=chloe] Next"],
+        )
+        self.assertEqual(
+            "".join(spoken_texts(processor)),
+            "Before [voice=james\nAfter Next",
+        )
+        self.assertEqual([frame.voice for frame in expressions(processor)], ["chloe"])
+
+    async def test_multi_voice_story_survives_character_sized_chunks(self):
+        story = (
+            "Narrator. [voice=james, angry] You don't stand a chance. "
+            "[voice=chloe, fearful] Oh no. [voice=default, calm] Then the hero stepped forward."
+        )
+        processor = CaptureProcessor()
+        await self._turn(processor, list(story))
+        self.assertEqual(
+            "".join(spoken_texts(processor)),
+            "Narrator. You don't stand a chance. Oh no. Then the hero stepped forward.",
+        )
+        self.assertEqual(
+            [frame.voice for frame in expressions(processor)],
+            ["james", "chloe", "default"],
+        )
+
     async def test_short_unclosed_bracket_is_flushed_at_turn_end(self):
         processor = CaptureProcessor()
         await self._turn(processor, ["[hap"])
@@ -219,12 +303,97 @@ class ExpressionStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("*laughs*", "".join(spoken_texts(processor)))
         self.assertEqual(spoken_texts(processor)[0], "Hello ")
 
+    async def test_mid_turn_multi_voice_story_split_across_chunks(self):
+        processor = CaptureProcessor()
+        await self._turn(
+            processor,
+            [
+                "Narrator. [voice=ja",
+                "mes, angry] You don't stand a chance. ",
+                "[voice:chloe, fearful] Oh no, what do I do? ",
+                "[voice=default, calm] Then the hero stepped forward.",
+            ],
+        )
+        stream = [
+            frame
+            for frame in processor.sent
+            if isinstance(frame, (LLMTextFrame, TTSExpressionFrame))
+        ]
+        self.assertEqual(
+            [type(frame) for frame in stream],
+            [
+                LLMTextFrame,
+                TTSExpressionFrame,
+                LLMTextFrame,
+                TTSExpressionFrame,
+                LLMTextFrame,
+                TTSExpressionFrame,
+                LLMTextFrame,
+            ],
+        )
+        self.assertEqual(
+            [frame.voice for frame in expressions(processor)],
+            ["james", "chloe", "default"],
+        )
+        self.assertEqual(
+            "".join(spoken_texts(processor)),
+            "Narrator. You don't stand a chance. Oh no, what do I do? "
+            "Then the hero stepped forward.",
+        )
+        self.assertEqual(processor.get_stats()["tagged_turns"], 1)
+        self.assertEqual(processor.get_stats()["untagged_turns"], 0)
+        self.assertEqual(processor.get_stats()["tag_switches"], 3)
+
+    async def test_mid_turn_chunk_without_open_bracket_is_not_buffered(self):
+        processor = CaptureProcessor()
+        await processor.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
+        await processor.process_frame(
+            LLMTextFrame("[voice=james] Hello"), FrameDirection.DOWNSTREAM
+        )
+        await processor.process_frame(LLMTextFrame(" world"), FrameDirection.DOWNSTREAM)
+        self.assertEqual(spoken_texts(processor), ["Hello", " world"])
+        self.assertEqual(processor._buffer, "")
+        await processor.process_frame(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
+
+    async def test_mid_turn_sentinels_survive_and_stage_direction_is_removed(self):
+        for text in ("Before [1] after", "Before [IGNORE] after"):
+            with self.subTest(text=text):
+                processor = CaptureProcessor()
+                await self._turn(processor, [text])
+                self.assertEqual("".join(spoken_texts(processor)), text)
+                self.assertEqual(expressions(processor), [])
+
+        processor = CaptureProcessor()
+        await self._turn(processor, ["Hello [laughs] world"])
+        self.assertEqual("".join(spoken_texts(processor)), "Hello world")
+        self.assertNotIn("[laughs]", "".join(spoken_texts(processor)))
+
+    async def test_multiple_directives_in_one_chunk(self):
+        processor = CaptureProcessor()
+        await self._turn(
+            processor,
+            ["[voice=james] One [voice=chloe] Two [voice=default] Three"],
+        )
+        self.assertEqual(spoken_texts(processor), ["One ", "Two ", "Three"])
+        self.assertEqual(
+            [frame.voice for frame in expressions(processor)],
+            ["james", "chloe", "default"],
+        )
+        self.assertEqual(processor.get_stats()["tag_switches"], 3)
+
     async def test_stats_track_last_tag(self):
         processor = CaptureProcessor()
         await self._turn(processor, ["[warm, lively] Hello"])
         self.assertEqual(
             processor.get_stats(),
-            {"tagged_turns": 1, "untagged_turns": 0, "last_emotion": "happy", "last_level": 1},
+            {
+                "tagged_turns": 1,
+                "untagged_turns": 0,
+                "tag_switches": 1,
+                "last_emotion": "happy",
+                "last_level": 1,
+                "last_voice": None,
+            },
         )
 
 

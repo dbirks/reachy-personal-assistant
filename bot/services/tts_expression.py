@@ -1,10 +1,9 @@
-"""Optional leading expression tags for streamed, expressive TTS text."""
+"""Streamed text with optional mid-turn Caesura expression directives."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Literal
 
 from pipecat.frames.frames import (
     DataFrame,
@@ -17,6 +16,17 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 CAESURA_EMOTIONS: tuple[str, ...] = ("happy", "sad", "angry", "surprised", "fearful")
+CAESURA_VOICES: tuple[str, ...] = (
+    # English female / male
+    "grace", "emma", "chloe", "hannah",
+    "owen", "james", "ethan", "daniel",
+    # Multilingual
+    "sofia", "alina", "timur", "arman",
+    # Russian / Kazakh
+    "anna", "ivan", "dmitry",
+    "aigerim", "dana", "aruzhan", "madina", "zhanar", "nurlan", "yerlan", "daulet",
+)
+CAESURA_FEMALE_VOICES: tuple[str, ...] = ("grace", "emma", "chloe", "hannah", "sofia", "alina")
 
 EXPRESSIVE_TTS_INSTRUCTION: str = (
     "Your voice engine (Caesura) naturally delivers a warm, human cadence from clean "
@@ -26,15 +36,27 @@ EXPRESSIVE_TTS_INSTRUCTION: str = (
     "through word choice and clause pacing rather than exclamation marks. Never write "
     "literal filler words (um, uh, er), typed laughter (haha, lol), or inline stage "
     "directions (*laughs*, (sighs), [chuckles]); Caesura handles its own subtle rhythm, "
-    "and written laughs or stage markers sound awkward or robotic. Use ONE optional "
-    "leading bracket tag sparingly only when the moment genuinely calls for a clear "
+    "and written laughs or stage markers sound awkward or robotic. Use bracket tags "
+    "sparingly, usually one leading tag only when the moment genuinely calls for a clear "
     "shift in feeling or energy: [happy] for good news, celebrating, or a lighthearted "
     "joke; [warm] or [lively] for extra casual conversational energy; [sad] or [gentle] "
     "for empathy, bad news, or a sincere apology; [surprised] for a genuine plot twist "
     "or astonishment; [calm] for serious, quiet, focused, or bedtime/sleep; [angry] or "
     "[fearful] only for clearly appropriate dramatic or playful storytelling. You may "
     "pair an emotion with energy (e.g. [happy, lively] or [sad, calm]), followed by a "
-    "space and your spoken reply. Never overuse tags on plain factual or neutral turns."
+    "space and your spoken reply. Never overuse tags on plain factual or neutral turns. "
+    "For multi-character stories, dialogue, impressions, or an emotional shift mid-reply, "
+    "place a compact [...] tag right before any sentence to switch voice, emotion, or "
+    "liveliness mid-turn. Keep every character in the same female Caesura voice family: "
+    "grace is the default narrator, with emma, chloe, hannah, sofia, and alina as character "
+    "options. Use only female voices, and combine them with emotion (happy, sad, angry, "
+    "surprised, fearful) and energy (calm, lively) to make each character distinct. Use "
+    "voice=default to return to the narrator voice. Example: The little mouse shivered in "
+    "the dark. [voice=hannah, angry] You don't stand a chance against me. [voice=chloe, "
+    "fearful] Oh no, what do I do? [voice=emma, lively] Don't worry, I've got this! "
+    "[voice=default, calm] And then the hero stepped forward. Use multi-voice switching "
+    "only when acting out stories, characters, or impressions; keep normal conversation in "
+    "your default voice without overusing tags."
 )
 
 
@@ -45,6 +67,14 @@ class TTSExpressionFrame(DataFrame):
     emotion: str | None = None
     level: int | None = None
     strength: float | None = None
+    voice: str | None = None
+
+
+@dataclass(frozen=True)
+class ExpressionDirective:
+    emotion: str | None = None
+    level: int | None = None
+    voice: str | None = None
 
 
 # Values are (emotion, implicit level); a direct emotion has no implicit level.
@@ -107,22 +137,31 @@ _LEVEL_TOKENS: dict[str, int] = {
 }
 
 
-def parse_expression_tag(tag_body: str) -> tuple[str | None, int | None] | None:
-    """Parse a complete directive body, rejecting unknown or sentinel tokens."""
+def parse_expression_directive(tag_body: str) -> ExpressionDirective | None:
+    """Parse emotion, energy, and Caesura voice tokens without swallowing prose."""
     tokens = [token for token in re.split(r"[,/|\s]+", tag_body.lower()) if token]
-    if not tokens or "ignore" in tokens:
+    if not tokens or any("ignore" in token for token in tokens):
         return None
 
     emotion: str | None = None
     implicit_level: int | None = None
     explicit_level: int | None = None
+    voice: str | None = None
     for token in tokens:
         if token in _EMOTION_TOKENS:
             emotion, implicit_level = _EMOTION_TOKENS[token]
         elif token in _LEVEL_TOKENS:
             explicit_level = _LEVEL_TOKENS[token]
+        elif token.startswith(("voice=", "voice:")):
+            name = token[6:]
+            if name == "reset":
+                name = "default"
+            if name not in CAESURA_VOICES and name != "default":
+                # Unknown voices make the bracket ordinary prose.
+                return None
+            voice = name
         else:
-            # Bracketed prose and numeric text are speech, not directives.
+            # Bracketed prose, numeric text, and unknown voices are speech.
             return None
 
     if explicit_level is not None:
@@ -133,7 +172,15 @@ def parse_expression_tag(tag_body: str) -> tuple[str | None, int | None] | None:
         level = 1
     else:
         level = implicit_level
-    return emotion, level
+    return ExpressionDirective(emotion=emotion, level=level, voice=voice)
+
+
+def parse_expression_tag(tag_body: str) -> tuple[str | None, int | None] | None:
+    """Backwards-compatible emotion/level view of a directive."""
+    directive = parse_expression_directive(tag_body)
+    if directive is None:
+        return None
+    return directive.emotion, directive.level
 
 
 _STAGE_WORDS = (
@@ -167,38 +214,59 @@ def strip_stage_directions(text: str) -> str:
     return re.sub(r" {2,}", " ", cleaned)
 
 
-ExpressionState = Literal["undecided", "passthrough"]
-
-
 class TTSExpressionProcessor(FrameProcessor):
-    """Stream ordinary text immediately while optionally parsing one leading tag."""
+    """Stream ordinary text immediately and parse expression tags anywhere."""
 
     def __init__(
         self, *, strip_inline_directions: bool = True, max_tag_chars: int = 48
     ) -> None:
         super().__init__()
-        self._state: ExpressionState = "undecided"
         self._buffer = ""
         self._after_tag = False
+        self._turn_has_tag = False
+        self._turn_has_content = False
+        self._turn_counted_untagged = False
+        self._last_frame_was_text = False
+        self._last_text_ended_space = False
+        self._normalize_space_after_direction = False
         self._strip_inline_directions = strip_inline_directions
         self._max_tag_chars = max_tag_chars
         self.tagged_turns = 0
         self.untagged_turns = 0
+        self.tag_switches = 0
         self.last_emotion: str | None = None
         self.last_level: int | None = None
+        self.last_voice: str | None = None
 
     def get_stats(self) -> dict:
         return {
             "tagged_turns": self.tagged_turns,
             "untagged_turns": self.untagged_turns,
+            "tag_switches": self.tag_switches,
             "last_emotion": self.last_emotion,
             "last_level": self.last_level,
+            "last_voice": self.last_voice,
         }
 
     def _reset(self) -> None:
-        self._state = "undecided"
         self._buffer = ""
         self._after_tag = False
+        self._turn_has_tag = False
+        self._turn_has_content = False
+        self._turn_counted_untagged = False
+        self._last_frame_was_text = False
+        self._last_text_ended_space = False
+        self._normalize_space_after_direction = False
+
+    def _mark_content(self) -> None:
+        self._turn_has_content = True
+        if not self._turn_has_tag and not self._turn_counted_untagged:
+            self.untagged_turns += 1
+            self._turn_counted_untagged = True
+
+    def _finish_turn(self) -> None:
+        if self._turn_has_content:
+            self._mark_content()
 
     def _clean(self, text: str) -> str:
         if self._strip_inline_directions:
@@ -206,72 +274,131 @@ class TTSExpressionProcessor(FrameProcessor):
         return text
 
     async def _push_text(self, text: str, direction: FrameDirection) -> None:
-        text = self._clean(text)
+        if self._strip_inline_directions and _STAGE_DIRECTION_RE.search(text):
+            self._normalize_space_after_direction = True
+        await self._push_cleaned(self._clean(text), direction)
+
+    async def _push_cleaned(self, text: str, direction: FrameDirection) -> None:
         if self._after_tag:
             text = text.lstrip()
+            self._normalize_space_after_direction = False
             if not text:
                 return
             self._after_tag = False
+        if self._normalize_space_after_direction and text.startswith(" "):
+            if self._last_frame_was_text and self._last_text_ended_space:
+                text = text.lstrip(" ")
+            else:
+                text = " " + text.lstrip(" ")
         if text:
+            self._normalize_space_after_direction = False
+            self._mark_content()
+            self._last_frame_was_text = True
+            self._last_text_ended_space = text.endswith(" ")
             await self.push_frame(LLMTextFrame(text=text), direction)
 
+    async def _push_raw(self, text: str, direction: FrameDirection) -> None:
+        if not text:
+            return
+        self._after_tag = False
+        self._normalize_space_after_direction = False
+        self._mark_content()
+        self._last_frame_was_text = True
+        self._last_text_ended_space = text.endswith(" ")
+        await self.push_frame(LLMTextFrame(text=text), direction)
+
     async def _flush_tail(self, direction: FrameDirection) -> None:
-        if self._state == "undecided" and self._buffer:
+        if self._buffer:
             pending = self._buffer
             self._buffer = ""
-            self.untagged_turns += 1
-            await self.push_frame(LLMTextFrame(text=pending), direction)
+            await self._push_raw(pending, direction)
 
     async def _handle_text(self, frame: LLMTextFrame, direction: FrameDirection) -> None:
-        if self._state == "passthrough":
-            await self._push_text(frame.text, direction)
-            return
+        text = frame.text
+        while text or self._buffer:
+            if not self._buffer:
+                if "[" not in text:
+                    # Ordinary chunks never wait for a possible future tag.
+                    await self._push_text(text, direction)
+                    return
+                before, text = text.split("[", 1)
+                if before:
+                    await self._push_text(before, direction)
+                self._buffer = "["
 
-        self._buffer += frame.text
-        stripped = self._buffer.lstrip()
-        if not stripped:
-            return
-        if stripped[0] != "[":
-            self._state = "passthrough"
-            self.untagged_turns += 1
-            pending = self._buffer
-            self._buffer = ""
-            await self._push_text(pending, direction)
-            return
+            self._buffer += text
+            close_idx = self._buffer.find("]")
+            newline_idx = self._buffer.find("\n")
+            if newline_idx >= 0 and (close_idx < 0 or newline_idx < close_idx):
+                # A newline ends a potential tag; leave later brackets for the loop.
+                pending = self._buffer
+                self._buffer = ""
+                await self._push_raw(pending[: newline_idx + 1], direction)
+                text = pending[newline_idx + 1 :]
+                continue
+            if close_idx < 0:
+                if len(self._buffer) > self._max_tag_chars:
+                    pending = self._buffer
+                    self._buffer = ""
+                    await self._push_raw(pending, direction)
+                return
 
-        close_idx = stripped.find("]")
-        if close_idx >= 0:
-            tag_body = stripped[1:close_idx]
-            rest = stripped[close_idx + 1 :]
-            pending = self._buffer
+            bracket = self._buffer[: close_idx + 1]
+            if len(bracket) > self._max_tag_chars:
+                # Overlong brackets are prose; retain the bracket and parse the rest.
+                text = self._buffer[close_idx + 1 :]
+                self._buffer = ""
+                await self._push_raw(bracket, direction)
+                continue
+            tag_body = self._buffer[1:close_idx]
+            text = self._buffer[close_idx + 1 :]
             self._buffer = ""
-            self._state = "passthrough"
-            parsed = parse_expression_tag(tag_body)
-            if parsed is not None:
-                emotion, level = parsed
+            parsed = parse_expression_directive(tag_body)
+            if parsed is None:
+                # Known acted directions disappear; math and prose remain speech.
+                self._mark_content()
+                next_open = text.find("[")
+                if next_open >= 0:
+                    segment = bracket + text[:next_open]
+                    text = text[next_open:]
+                else:
+                    segment = bracket + text
+                    text = ""
+                if self._strip_inline_directions and _STAGE_DIRECTION_RE.search(segment):
+                    self._normalize_space_after_direction = True
+                cleaned = self._clean(segment)
+                await self._push_cleaned(cleaned, direction)
+                if not text:
+                    return
+                continue
+
+            if not self._turn_has_tag:
+                if self._turn_counted_untagged:
+                    # A later tag makes this a tagged turn, not an untagged one.
+                    self.untagged_turns -= 1
+                    self._turn_counted_untagged = False
                 self.tagged_turns += 1
-                self.last_emotion = emotion
-                self.last_level = level
-                self._after_tag = True
-                await self.push_frame(
-                    TTSExpressionFrame(emotion=emotion, level=level), direction
-                )
-                await self._push_text(rest.lstrip(), direction)
-            else:
-                self.untagged_turns += 1
-                await self.push_frame(LLMTextFrame(text=pending), direction)
-            return
-
-        if len(stripped) > self._max_tag_chars or "\n" in stripped:
-            self._state = "passthrough"
-            self.untagged_turns += 1
-            pending = self._buffer
-            self._buffer = ""
-            await self.push_frame(LLMTextFrame(text=pending), direction)
+                self._turn_has_tag = True
+            self.tag_switches += 1
+            self.last_emotion = parsed.emotion
+            self.last_level = parsed.level
+            self.last_voice = parsed.voice
+            self._after_tag = True
+            self._normalize_space_after_direction = False
+            self._last_frame_was_text = False
+            await self.push_frame(
+                TTSExpressionFrame(
+                    emotion=parsed.emotion,
+                    level=parsed.level,
+                    voice=parsed.voice,
+                ),
+                direction,
+            )
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         if isinstance(frame, LLMFullResponseEndFrame):
             await self._flush_tail(direction)
+            self._finish_turn()
             self._reset()
         elif isinstance(frame, (LLMFullResponseStartFrame, InterruptionFrame)):
             self._reset()
