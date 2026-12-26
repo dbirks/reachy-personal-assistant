@@ -1,20 +1,26 @@
 """Lightweight USB-camera gaze provider (no GStreamer, no frame persistence).
 
 Reachy Mini's USB camera is exposed directly as V4L2 (e.g. ``/dev/video2``)
-and can be polled at low FPS with OpenCV plus a bundled Haar cascade.  This
-provider keeps a tiny CPU footprint: frames are downscaled to <= 320 px wide,
-processed by a single daemon thread, and are never written to disk.  Every
-failure mode degrades to "no face" instead of raising.
+and can be polled at low FPS.  Detection prefers the bundled Pollen Robotics
+YuNet ONNX face detector (``reachy_mini.vision.face_detector.FaceDetector``,
+~2 ms/frame on CPU at 320 px width) and automatically falls back to OpenCV's
+Haar cascade when YuNet is unavailable.  This provider keeps a tiny CPU
+footprint: frames are downscaled to <= 320 px wide, processed by a single
+daemon thread, and are never written to disk.  Every failure mode degrades
+to "no face" instead of raising.
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 from .gaze_source import GazeReading
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def discover_reachy_camera_device(
@@ -70,9 +76,10 @@ class UsbCameraGazeProvider:
         device: str | int | None = None,
         *,
         poll_hz: float = 3.0,
-        max_offset: float = 0.45,
-        min_face_ratio: float = 0.08,
+        max_offset: float = 0.65,
+        min_face_ratio: float = 0.05,
         stale_after_s: float = 1.5,
+        score_threshold: float = 0.5,
         capture_factory: Callable[[Any], Any] | None = None,
         detector: Any | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -82,14 +89,18 @@ class UsbCameraGazeProvider:
         self.max_offset = float(max_offset)
         self.min_face_ratio = float(min_face_ratio)
         self.stale_after_s = float(stale_after_s)
+        self.score_threshold = float(score_threshold)
         self._capture_factory = capture_factory
         self._detector = detector
+        #: "yunet", "haar", or None until a detector is loaded/injected.
+        self._detector_kind: str | None = None
         self._clock = clock
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._capture: Any | None = None
         self._last_reading = GazeReading()
+        self._last_state: tuple[bool, bool] = (False, False)
         self._running = False
 
     # -- lifecycle ---------------------------------------------------------
@@ -118,6 +129,11 @@ class UsbCameraGazeProvider:
             )
             self._thread.start()
             self._running = True
+            _LOGGER.info(
+                "UsbCameraGazeProvider started on %s using %s detector",
+                device,
+                self._detector_kind or "injected",
+            )
             return True
         except Exception:
             if capture is not None:
@@ -150,6 +166,25 @@ class UsbCameraGazeProvider:
         return capture
 
     def _load_detector(self) -> bool:
+        """Prefer the bundled YuNet detector; fall back to a Haar cascade."""
+        if self._try_load_yunet():
+            return True
+        return self._try_load_haar()
+
+    def _try_load_yunet(self) -> bool:
+        """Instantiate Pollen Robotics' YuNet detector, or return False."""
+        try:
+            from reachy_mini.vision.face_detector import FaceDetector
+
+            detector = FaceDetector(score_threshold=self.score_threshold)
+            self._detector = detector
+            self._detector_kind = "yunet"
+            return True
+        except Exception:
+            return False
+
+    def _try_load_haar(self) -> bool:
+        """Load OpenCV's bundled frontal-face Haar cascade, or return False."""
         try:
             import cv2
 
@@ -160,6 +195,7 @@ class UsbCameraGazeProvider:
             if detector.empty():
                 return False
             self._detector = detector
+            self._detector_kind = "haar"
             return True
         except Exception:
             return False
@@ -189,6 +225,7 @@ class UsbCameraGazeProvider:
                 pass
         with self._lock:
             self._last_reading = GazeReading()
+            self._last_state = (False, False)
         self._running = False
 
     def __enter__(self) -> "UsbCameraGazeProvider":
@@ -212,40 +249,94 @@ class UsbCameraGazeProvider:
                 ok, frame = False, None
             if ok and frame is not None:
                 reading = self._analyze(frame, now)
+        changed = False
         with self._lock:
             self._last_reading = reading
+            state = (reading.face_detected, reading.looking_at_robot)
+            if state != self._last_state:
+                self._last_state = state
+                changed = True
+        if changed:
+            # Privacy-safe: booleans and rounded coordinates only, never frames.
+            _LOGGER.info(
+                "usb gaze state: face_detected=%s looking_at_robot=%s x=%s y=%s",
+                reading.face_detected,
+                reading.looking_at_robot,
+                None if reading.x is None else round(reading.x, 2),
+                None if reading.y is None else round(reading.y, 2),
+            )
         return reading
 
     def _analyze(self, frame: Any, now: float) -> GazeReading:
         import cv2
 
-        gray = frame
-        if getattr(gray, "ndim", 2) == 3:
-            gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
-        height, width = gray.shape[:2]
+        small = frame
+        height, width = small.shape[:2]
         if width > self.MAX_WIDTH:
             new_width = self.MAX_WIDTH
             new_height = max(1, int(round(height * new_width / width)))
-            gray = cv2.resize(
-                gray, (new_width, new_height), interpolation=cv2.INTER_AREA
+            small = cv2.resize(
+                small, (new_width, new_height), interpolation=cv2.INTER_AREA
             )
-            height, width = gray.shape[:2]
+            height, width = small.shape[:2]
         if width <= 0 or height <= 0:
             return GazeReading(timestamp=now)
-        faces = self._detector.detectMultiScale(
-            gray, scaleFactor=1.2, minNeighbors=5, minSize=(24, 24)
-        )
+        detector = self._detector
+        if detector is None:
+            return GazeReading(timestamp=now)
+        if hasattr(detector, "detect"):
+            return self._analyze_yunet(small, now)
+        if hasattr(detector, "detectMultiScale"):
+            gray = small
+            if getattr(gray, "ndim", 2) == 3:
+                gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+            faces = detector.detectMultiScale(
+                gray, scaleFactor=1.2, minNeighbors=5, minSize=(24, 24)
+            )
+            if faces is None or len(faces) == 0:
+                return GazeReading(timestamp=now)
+            largest = max(faces, key=lambda face: face[2] * face[3])
+            fx, fy, fw, fh = (float(value) for value in largest[:4])
+            x = ((fx + fw / 2.0) / width) * 2.0 - 1.0
+            y = ((fy + fh / 2.0) / height) * 2.0 - 1.0
+            face_ratio = fw / width
+            looking = (
+                abs(x) <= self.max_offset
+                and abs(y) <= self.max_offset
+                and face_ratio >= self.min_face_ratio
+            )
+            return GazeReading(True, looking, x, y, now)
+        return GazeReading(timestamp=now)
+
+    def _analyze_yunet(self, frame_bgr: Any, now: float) -> GazeReading:
+        """Geometry for YuNet-style detectors returning ``Face`` objects."""
+        import cv2
+
+        if getattr(frame_bgr, "ndim", 2) == 2:
+            frame_bgr = cv2.cvtColor(frame_bgr, cv2.COLOR_GRAY2BGR)
+        faces = self._detector.detect(frame_bgr)
         if faces is None or len(faces) == 0:
             return GazeReading(timestamp=now)
-        largest = max(faces, key=lambda face: face[2] * face[3])
-        fx, fy, fw, fh = (float(value) for value in largest[:4])
-        x = ((fx + fw / 2.0) / width) * 2.0 - 1.0
-        y = ((fy + fh / 2.0) / height) * 2.0 - 1.0
+        height, width = frame_bgr.shape[:2]
+        largest = max(faces, key=lambda face: face.bbox[2] * face.bbox[3])
+        fx, fy, fw, fh = (float(value) for value in largest.bbox)
+        cx = fx + fw / 2.0
+        cy = fy + fh / 2.0
+        x = (cx / width) * 2.0 - 1.0
+        y = (cy / height) * 2.0 - 1.0
         face_ratio = fw / width
+        frontal_pose = True
+        left_eye = getattr(largest, "left_eye", None)
+        right_eye = getattr(largest, "right_eye", None)
+        nose = getattr(largest, "nose", None)
+        if left_eye is not None and right_eye is not None and nose is not None:
+            eye_mid_x = (float(left_eye[0]) + float(right_eye[0])) / 2.0
+            frontal_pose = abs(float(nose[0]) - eye_mid_x) <= 0.35 * max(1.0, fw)
         looking = (
             abs(x) <= self.max_offset
             and abs(y) <= self.max_offset
             and face_ratio >= self.min_face_ratio
+            and frontal_pose
         )
         return GazeReading(True, looking, x, y, now)
 

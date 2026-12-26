@@ -72,6 +72,31 @@ class FakeDetector:
         return self.faces
 
 
+class FakeFace:
+    """Mimics ``reachy_mini.vision.face_detector.Face`` (bbox + landmarks)."""
+
+    def __init__(self, bbox, left_eye, right_eye, nose, score: float = 0.9):
+        self.bbox = bbox
+        self.left_eye = left_eye
+        self.right_eye = right_eye
+        self.nose = nose
+        self.score = score
+
+
+class FakeYunetDetector:
+    """YuNet-style detector: ``detect(bgr) -> sequence of Face-like objects``."""
+
+    def __init__(self, faces=()):
+        self.faces = list(faces)
+        self.calls = 0
+        self.last_shape = None
+
+    def detect(self, frame_bgr):
+        self.calls += 1
+        self.last_shape = frame_bgr.shape
+        return self.faces
+
+
 class FakeClock:
     def __init__(self, now: float = 100.0):
         self.now = now
@@ -129,7 +154,7 @@ class DiscoverReachyCameraDeviceTests(unittest.TestCase):
 
 
 class PollOnceGeometryTests(unittest.TestCase):
-    def _provider(self, faces, frame=None):
+    def _provider(self, faces, frame=None, **overrides):
         frame = make_frame() if frame is None else frame
         capture = FakeCapture([frame])
         detector = FakeDetector(faces)
@@ -138,6 +163,7 @@ class PollOnceGeometryTests(unittest.TestCase):
             capture_factory=lambda device: capture,
             detector=detector,
             clock=FakeClock(),
+            **overrides,
         )
         # Inject without start() so geometry assertions stay deterministic.
         provider._capture = capture
@@ -164,7 +190,7 @@ class PollOnceGeometryTests(unittest.TestCase):
         self.assertEqual(detector.last_shape, (240, 320))
 
     def test_off_center_face_not_looking(self):
-        # centre x = 280/320 -> x = 0.75 > max_offset (0.45)
+        # centre x = 280/320 -> x = 0.75 > max_offset (0.65 default)
         provider, _, _ = self._provider(np.array([[250, 100, 60, 60]]))
         reading = provider.poll_once()
         self.assertTrue(reading.face_detected)
@@ -172,8 +198,11 @@ class PollOnceGeometryTests(unittest.TestCase):
         self.assertGreater(abs(reading.x), 0.45)
 
     def test_tiny_distant_face_not_looking(self):
-        # width ratio 20/320 = 0.0625 < min_face_ratio (0.08)
-        provider, _, _ = self._provider(np.array([[150, 100, 20, 20]]))
+        # width ratio 20/320 = 0.0625; below the explicit 0.08 threshold
+        # (the 0.05 default accepts it, so pin the stricter value here).
+        provider, _, _ = self._provider(
+            np.array([[150, 100, 20, 20]]), min_face_ratio=0.08
+        )
         reading = provider.poll_once()
         self.assertTrue(reading.face_detected)
         self.assertFalse(reading.looking_at_robot)
@@ -309,6 +338,147 @@ class ThreadLifecycleTests(unittest.TestCase):
         self.assertEqual(capture.release_calls, 1)
         self.assertIsNone(provider._thread)
         self.assertEqual(provider.current_gaze(), GazeReading())
+
+
+class YunetGeometryTests(unittest.TestCase):
+    """Geometry for injected YuNet-style detectors (``detect`` + Face objects)."""
+
+    def _provider(self, faces):
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)  # color BGR frame
+        capture = FakeCapture([frame])
+        detector = FakeYunetDetector(faces)
+        provider = UsbCameraGazeProvider(
+            device="/dev/fake-video",
+            capture_factory=lambda device: capture,
+            detector=detector,
+            clock=FakeClock(),
+        )
+        provider._capture = capture
+        provider._detector = detector
+        return provider, detector
+
+    def test_centered_frontal_face_is_looking(self):
+        # 640x480 frame downscales to 320x240 BGR; face centred in that space.
+        face = FakeFace(
+            bbox=(110.0, 70.0, 100.0, 100.0),
+            left_eye=(135.0, 100.0),
+            right_eye=(185.0, 100.0),
+            nose=(160.0, 130.0),  # symmetric: on the eye midpoint
+        )
+        provider, detector = self._provider([face])
+        reading = provider.poll_once()
+        self.assertTrue(reading.face_detected)
+        self.assertTrue(reading.looking_at_robot)
+        self.assertAlmostEqual(reading.x, 0.0, places=6)
+        self.assertAlmostEqual(reading.y, 0.0, places=6)
+        self.assertEqual(detector.last_shape, (240, 320, 3))  # BGR, downscaled
+
+    def test_profile_face_detected_but_not_looking(self):
+        face = FakeFace(
+            bbox=(110.0, 70.0, 100.0, 100.0),
+            left_eye=(135.0, 100.0),
+            right_eye=(185.0, 100.0),
+            nose=(205.0, 130.0),  # 45 px off midpoint > 0.35 * 100 -> turned
+        )
+        provider, _ = self._provider([face])
+        reading = provider.poll_once()
+        self.assertTrue(reading.face_detected)
+        self.assertFalse(reading.looking_at_robot)
+
+    def test_largest_face_wins(self):
+        small = FakeFace(
+            bbox=(10.0, 10.0, 20.0, 20.0),
+            left_eye=(14.0, 16.0),
+            right_eye=(26.0, 16.0),
+            nose=(20.0, 24.0),
+        )
+        big = FakeFace(
+            bbox=(110.0, 70.0, 100.0, 100.0),
+            left_eye=(135.0, 100.0),
+            right_eye=(185.0, 100.0),
+            nose=(160.0, 130.0),
+        )
+        provider, _ = self._provider([small, big])
+        reading = provider.poll_once()
+        self.assertAlmostEqual(reading.x, 0.0, places=6)  # the big centred face
+        self.assertTrue(reading.looking_at_robot)
+
+    def test_missing_landmarks_treated_as_frontal(self):
+        face = FakeFace(
+            bbox=(110.0, 70.0, 100.0, 100.0),
+            left_eye=None,
+            right_eye=None,
+            nose=None,
+        )
+        provider, _ = self._provider([face])
+        reading = provider.poll_once()
+        self.assertTrue(reading.face_detected)
+        self.assertTrue(reading.looking_at_robot)
+
+    def test_no_faces(self):
+        provider, _ = self._provider([])
+        reading = provider.poll_once()
+        self.assertFalse(reading.face_detected)
+        self.assertIsNone(reading.x)
+
+
+class DetectorSelectionTests(unittest.TestCase):
+    """Auto-selection: prefer bundled YuNet, fall back to Haar on failure."""
+
+    def test_yunet_preferred_when_available(self):
+        capture = FakeCapture([np.zeros((480, 640, 3), dtype=np.uint8)])
+        fake = FakeYunetDetector()
+        with patch(
+            "reachy_mini.vision.face_detector.FaceDetector", return_value=fake
+        ) as ctor:
+            provider = UsbCameraGazeProvider(
+                device="/dev/fake-video",
+                capture_factory=lambda device: capture,
+                clock=FakeClock(),
+            )
+            self.assertTrue(provider.start())
+        try:
+            self.assertEqual(provider._detector_kind, "yunet")
+            self.assertIs(provider._detector, fake)
+            ctor.assert_called_once_with(score_threshold=0.5)
+        finally:
+            provider.close()
+
+    def test_yunet_constructor_failure_falls_back_to_haar(self):
+        capture = FakeCapture([make_frame()])
+        with patch(
+            "reachy_mini.vision.face_detector.FaceDetector",
+            side_effect=RuntimeError("model unavailable"),
+        ):
+            provider = UsbCameraGazeProvider(
+                device="/dev/fake-video",
+                capture_factory=lambda device: capture,
+                clock=FakeClock(),
+            )
+            self.assertTrue(provider.start())
+        try:
+            self.assertEqual(provider._detector_kind, "haar")
+            self.assertTrue(hasattr(provider._detector, "detectMultiScale"))
+        finally:
+            provider.close()
+
+    def test_custom_score_threshold_reaches_yunet(self):
+        capture = FakeCapture([np.zeros((480, 640, 3), dtype=np.uint8)])
+        fake = FakeYunetDetector()
+        with patch(
+            "reachy_mini.vision.face_detector.FaceDetector", return_value=fake
+        ) as ctor:
+            provider = UsbCameraGazeProvider(
+                device="/dev/fake-video",
+                score_threshold=0.75,
+                capture_factory=lambda device: capture,
+                clock=FakeClock(),
+            )
+            self.assertTrue(provider.start())
+        try:
+            ctor.assert_called_once_with(score_threshold=0.75)
+        finally:
+            provider.close()
 
 
 if __name__ == "__main__":
