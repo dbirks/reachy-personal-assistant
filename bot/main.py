@@ -171,6 +171,14 @@ async def bot(runner_args: RunnerArguments) -> None:
     await run_bot(transport, runner_args, config=config)
 
 
+def _reachy_idle_timeout(runner_args: RunnerArguments | None) -> float | None:
+    """Keep persistent tabletop hardware alive through quiet periods."""
+    configured = getattr(runner_args, "pipeline_idle_timeout_secs", 300.0)
+    # Pipecat's browser-session default would end a sleeping Reachy after five
+    # minutes.  Preserve an explicitly non-default custom timeout instead.
+    return None if configured == 300.0 else configured
+
+
 async def run_reachy(config: Any, runner_args: RunnerArguments | None = None) -> None:
     """Run directly through the Reachy daemon's media manager."""
     # A CLI flag must override browser settings from the selected profile.
@@ -261,9 +269,7 @@ async def run_reachy(config: Any, runner_args: RunnerArguments | None = None) ->
             config,
             transport,
             handle_sigint=getattr(runner_args, "handle_sigint", True),
-            idle_timeout_secs=getattr(
-                runner_args, "pipeline_idle_timeout_secs", 300.0
-            ),
+            idle_timeout_secs=_reachy_idle_timeout(runner_args),
             environ=os.environ,
             reachy_service=service,
             gaze_provider=gaze_provider,

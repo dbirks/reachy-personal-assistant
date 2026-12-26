@@ -17,7 +17,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.processors.aggregators.llm_context import LLMContext
 
-from attention.doa_source import StaticDoAProvider
+from attention.doa_source import DoAReading, StaticDoAProvider
 from attention.gaze_source import StaticGazeProvider
 from attention.natural_gate import (
     RoomCueAnnotatorProcessor,
@@ -66,6 +66,29 @@ class ExplodingGazeProvider:
 class ExplodingDoAProvider:
     def current_doa(self):
         raise RuntimeError("DoA array offline")
+
+
+class RecentDoAProvider:
+    def __init__(self, reading):
+        self.reading = reading
+        self.recent_calls = 0
+
+    def recent_speech_doa(self):
+        self.recent_calls += 1
+        return self.reading
+
+    def current_doa(self):
+        raise AssertionError("current_doa() should not be called")
+
+
+class CurrentOnlyDoAProvider:
+    def __init__(self, reading):
+        self.reading = reading
+        self.current_calls = 0
+
+    def current_doa(self):
+        self.current_calls += 1
+        return self.reading
 
 
 def transcript(text: str) -> TranscriptionFrame:
@@ -147,6 +170,32 @@ class RoomCueAnnotationTests(unittest.IsolatedAsyncioTestCase):
         await processor.process_frame(transcript("side talk"), FrameDirection.DOWNSTREAM)
         self.assertIn("doa=unknown", processor.sent[0].text)
 
+    async def test_recent_speech_doa_prefers_recent_reading(self):
+        cases = [
+            (DoAReading(speech_detected=True, is_frontal=True), "frontal"),
+            (DoAReading(speech_detected=True, is_frontal=False), "off_axis"),
+            (None, "unknown"),
+            (DoAReading(speech_detected=False), "unknown"),
+        ]
+        for reading, cue in cases:
+            with self.subTest(cue=cue, reading=reading):
+                provider = RecentDoAProvider(reading)
+                processor = CaptureProcessor(doa_provider=provider)
+                await processor.process_frame(
+                    transcript("hello"), FrameDirection.DOWNSTREAM
+                )
+                self.assertIn(f"doa={cue}", processor.sent[0].text)
+                self.assertEqual(provider.recent_calls, 1)
+
+    async def test_current_only_doa_provider_still_works(self):
+        provider = CurrentOnlyDoAProvider(
+            DoAReading(speech_detected=True, is_frontal=True)
+        )
+        processor = CaptureProcessor(doa_provider=provider)
+        await processor.process_frame(transcript("hello"), FrameDirection.DOWNSTREAM)
+        self.assertIn("doa=frontal", processor.sent[0].text)
+        self.assertEqual(provider.current_calls, 1)
+
     async def test_blank_transcripts_pass_through_unannotated(self):
         processor = CaptureProcessor(gaze_provider=StaticGazeProvider())
         frame = transcript("   ")
@@ -174,6 +223,20 @@ class RoomCueAnnotationTests(unittest.IsolatedAsyncioTestCase):
         await processor.process_frame(frame, FrameDirection.UPSTREAM)
         self.assertIs(processor.sent[0], frame)
         self.assertEqual(processor.annotated_count, 0)
+
+class ReachyIdleTimeoutTests(unittest.TestCase):
+    def test_reachy_disables_default_timeout_and_preserves_custom(self):
+        from main import _reachy_idle_timeout
+
+        self.assertIsNone(_reachy_idle_timeout(None))
+        self.assertIsNone(
+            _reachy_idle_timeout(SimpleNamespace(pipeline_idle_timeout_secs=300.0))
+        )
+        self.assertEqual(
+            _reachy_idle_timeout(SimpleNamespace(pipeline_idle_timeout_secs=45.0)),
+            45.0,
+        )
+
 
 class PruneIgnoredTurnTests(unittest.TestCase):
     def test_trailing_user_message_alone_is_removed(self):

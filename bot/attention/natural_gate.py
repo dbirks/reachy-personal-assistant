@@ -89,10 +89,14 @@ class RoomCueAnnotatorProcessor(FrameProcessor):
         if self._doa_provider is None:
             return None
         try:
-            reading = self._doa_provider.current_doa()
-            if reading.speech_detected:
-                return bool(reading.is_frontal)
-            return None
+            recent_fn = getattr(self._doa_provider, "recent_speech_doa", None)
+            if callable(recent_fn):
+                reading = recent_fn()
+            else:
+                reading = self._doa_provider.current_doa()
+            if reading is None or not reading.speech_detected:
+                return None
+            return bool(reading.is_frontal)
         except Exception:
             LOGGER.debug(
                 "natural-gate: DoA provider failed; cue degrades to unknown",
