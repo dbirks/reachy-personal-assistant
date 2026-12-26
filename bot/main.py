@@ -155,21 +155,43 @@ async def run_reachy(config: Any, runner_args: RunnerArguments | None = None) ->
         "bot.services.reachy_transport",
     )
     robot = config.robot
+    # The Reachy SDK's GStreamer ``pulsesrc`` audio hangs under PipeWire and
+    # returns zero bytes.  The working pattern is ``reachy-mini-daemon
+    # --no-media`` (motors only) plus our native PipeWireReachyMedia adapter,
+    # so ``media_backend == "pipewire"`` selects that combination here and no
+    # external launcher script is needed.
+    use_pipewire = robot.media_backend == "pipewire"
+    pipewire_cls = None
+    if use_pipewire:
+        pipewire_cls = factory._load(
+            "PipeWireReachyMedia",
+            "services.pipewire_media",
+            "bot.services.pipewire_media",
+        )
     service = service_cls(
         mode=robot.mode,
         host=robot.host,
         port=robot.port,
-        media_backend=robot.media_backend,
+        media_backend="no_media" if use_pipewire else robot.media_backend,
     )
+    pipewire_media = None
     try:
         connected = await _maybe_await(service.connect())
         if connected is False:
             raise RuntimeError("Reachy daemon connection failed")
-        media = getattr(getattr(service, "robot", None), "media", None)
-        if media is None:
-            media = getattr(service, "media", None)
-        if media is None:
-            raise RuntimeError("Reachy service did not expose a media manager")
+        if use_pipewire:
+            pipewire_media = pipewire_cls(
+                sample_rate=16000,
+                echo_duck_gain=0.0,
+                echo_tail_ms=300.0,
+            )
+            media: Any = pipewire_media
+        else:
+            media = getattr(getattr(service, "robot", None), "media", None)
+            if media is None:
+                media = getattr(service, "media", None)
+            if media is None:
+                raise RuntimeError("Reachy service did not expose a media manager")
 
         params = TransportParams(
             audio_in_enabled=True,
@@ -197,6 +219,8 @@ async def run_reachy(config: Any, runner_args: RunnerArguments | None = None) ->
         _wire_transport_events(transport, built)
         await factory.run_built_pipeline(built)
     finally:
+        if pipewire_media is not None:
+            pipewire_media.close()
         await _disconnect_reachy(service)
 
 

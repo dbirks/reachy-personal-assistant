@@ -501,6 +501,128 @@ class EntrypointTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(service.disconnected)
 
 
+class RunReachyPipewireTests(unittest.IsolatedAsyncioTestCase):
+    """``media_backend == "pipewire"`` bypasses the SDK's GStreamer media."""
+
+    @staticmethod
+    def _loaders(service_cls, transport_cls, pipewire_cls=None):
+        loaders = {
+            "ReachyService": service_cls,
+            "ReachyLocalTransport": transport_cls,
+        }
+        if pipewire_cls is not None:
+            loaders["PipeWireReachyMedia"] = pipewire_cls
+        return loaders
+
+    async def test_pipewire_backend_uses_no_media_and_native_adapter(self):
+        config = BotConfig()
+        config.robot.media_backend = "pipewire"
+        service = SimpleNamespace(
+            connect=AsyncMock(return_value=True), disconnect=AsyncMock()
+        )
+        media = SimpleNamespace(close=Mock())
+        transport = SimpleNamespace()
+        built = SimpleNamespace(worker=SimpleNamespace())
+        service_cls = Mock(return_value=service)
+        pipewire_cls = Mock(return_value=media)
+        transport_cls = Mock(return_value=transport)
+        loaders = self._loaders(service_cls, transport_cls, pipewire_cls)
+        with (
+            patch.object(
+                factory, "_load", side_effect=lambda name, *a, **k: loaders[name]
+            ),
+            patch.object(factory, "build_pipeline", return_value=built),
+            patch.object(factory, "run_built_pipeline", AsyncMock()) as run_mock,
+            patch.object(main, "_wire_transport_events"),
+        ):
+            await main.run_reachy(config, runner_args=None)
+
+        service_cls.assert_called_once_with(
+            mode=config.robot.mode,
+            host=config.robot.host,
+            port=config.robot.port,
+            media_backend="no_media",
+        )
+        pipewire_cls.assert_called_once_with(
+            sample_rate=16000, echo_duck_gain=0.0, echo_tail_ms=300.0
+        )
+        transport_cls.assert_called_once()
+        self.assertIs(transport_cls.call_args.args[0], media)
+        self.assertEqual(
+            transport_cls.call_args.kwargs["input_sample_rate"],
+            config.stt.sample_rate,
+        )
+        run_mock.assert_awaited_once_with(built)
+        media.close.assert_called_once_with()
+        service.disconnect.assert_awaited_once()
+
+    async def test_pipewire_backend_cleans_up_when_pipeline_fails(self):
+        config = BotConfig()
+        config.robot.media_backend = "pipewire"
+        service = SimpleNamespace(
+            connect=AsyncMock(return_value=True), disconnect=AsyncMock()
+        )
+        media = SimpleNamespace(close=Mock())
+        transport = SimpleNamespace()
+        built = SimpleNamespace(worker=SimpleNamespace())
+        service_cls = Mock(return_value=service)
+        pipewire_cls = Mock(return_value=media)
+        transport_cls = Mock(return_value=transport)
+        loaders = self._loaders(service_cls, transport_cls, pipewire_cls)
+        with (
+            patch.object(
+                factory, "_load", side_effect=lambda name, *a, **k: loaders[name]
+            ),
+            patch.object(factory, "build_pipeline", return_value=built),
+            patch.object(
+                factory,
+                "run_built_pipeline",
+                AsyncMock(side_effect=RuntimeError("stop")),
+            ),
+            patch.object(main, "_wire_transport_events"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                await main.run_reachy(config, runner_args=None)
+
+        media.close.assert_called_once_with()
+        service.disconnect.assert_awaited_once()
+
+    async def test_non_pipewire_backend_keeps_sdk_media_unchanged(self):
+        config = BotConfig()
+        config.robot.media_backend = "local"
+        media_manager = object()
+        service = SimpleNamespace(
+            connect=AsyncMock(return_value=True),
+            disconnect=AsyncMock(),
+            robot=SimpleNamespace(media=media_manager),
+        )
+        transport = SimpleNamespace()
+        built = SimpleNamespace(worker=SimpleNamespace())
+        service_cls = Mock(return_value=service)
+        transport_cls = Mock(return_value=transport)
+        # No "PipeWireReachyMedia" entry: the loader would raise KeyError if
+        # the native adapter were requested for a non-PipeWire backend.
+        loaders = self._loaders(service_cls, transport_cls)
+        with (
+            patch.object(
+                factory, "_load", side_effect=lambda name, *a, **k: loaders[name]
+            ),
+            patch.object(factory, "build_pipeline", return_value=built),
+            patch.object(factory, "run_built_pipeline", AsyncMock()),
+            patch.object(main, "_wire_transport_events"),
+        ):
+            await main.run_reachy(config, runner_args=None)
+
+        service_cls.assert_called_once_with(
+            mode=config.robot.mode,
+            host=config.robot.host,
+            port=config.robot.port,
+            media_backend="local",
+        )
+        self.assertIs(transport_cls.call_args.args[0], media_manager)
+        service.disconnect.assert_awaited_once()
+
+
 class CommandLineTests(unittest.TestCase):
     def clean_environment(self):
         bot_dir = Path(__file__).resolve().parents[1]

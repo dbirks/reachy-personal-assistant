@@ -202,6 +202,10 @@ class BotConfig(_BaseConfig):
 _TRUTHY = {"1", "true", "yes", "on"}
 _FALSY = {"0", "false", "no", "off"}
 
+#: Stock Moonshine model sizes; any other name must be an explicit path
+#: (e.g. ``moonshine/base`` or a local checkpoint) or it gets normalized.
+_MOONSHINE_MODELS = {"tiny", "base", "small", "medium"}
+
 
 def _env_value(environ: Mapping[str, str], key: str) -> str | None:
     """Return ``environ[key]`` if it is set and non-empty, else ``None``."""
@@ -241,6 +245,17 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
         cfg.stt.provider = v  # type: ignore[assignment]
     if (v := _env_value(environ, "BOT_STT_MODEL")) is not None:
         cfg.stt.model = v
+    # Profiles default the STT model for the OpenAI-compatible backend; when
+    # the provider switches to Moonshine without an explicit model, the
+    # profile's model would crash Moonshine with "Invalid model
+    # architecture string", so fall back to the smallest safe checkpoint.
+    if cfg.stt.provider == "moonshine" and _env_value(
+        environ, "BOT_STT_MODEL"
+    ) is None:
+        if cfg.stt.model not in _MOONSHINE_MODELS and not cfg.stt.model.startswith(
+            "moonshine/"
+        ):
+            cfg.stt.model = "base"
     if (v := _env_value(environ, "BOT_TTS_PROVIDER")) is not None:
         cfg.tts.provider = v  # type: ignore[assignment]
     if (v := _env_value(environ, "BOT_TTS_MODEL")) is not None:

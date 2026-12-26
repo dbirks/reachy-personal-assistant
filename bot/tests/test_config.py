@@ -348,6 +348,33 @@ class TestEnvOverrides(unittest.TestCase):
                 profile="mock", environ={"BOT_TOOLS_ENABLED": "maybe"}
             )
 
+    def test_moonshine_provider_normalizes_foreign_model(self):
+        # robot.yaml ships the OpenAI-compatible ASR model; switching the
+        # provider alone must not leave Moonshine with that name.
+        loaded = cfg.load_config(
+            profile="robot", environ={"BOT_STT_PROVIDER": "moonshine"}
+        )
+        self.assertEqual(loaded.stt.provider, "moonshine")
+        self.assertEqual(loaded.stt.model, "base")
+
+    def test_moonshine_explicit_model_is_preserved(self):
+        loaded = cfg.load_config(
+            profile="robot",
+            environ={"BOT_STT_PROVIDER": "moonshine", "BOT_STT_MODEL": "tiny"},
+        )
+        self.assertEqual(loaded.stt.provider, "moonshine")
+        self.assertEqual(loaded.stt.model, "tiny")
+
+    def test_moonshine_namespaced_model_is_preserved(self):
+        loaded = cfg.load_config(
+            profile="robot",
+            environ={
+                "BOT_STT_PROVIDER": "moonshine",
+                "BOT_STT_MODEL": "moonshine/small",
+            },
+        )
+        self.assertEqual(loaded.stt.model, "moonshine/small")
+
 
 class TestNewDefaults(unittest.TestCase):
     def test_llm_defaults_zero_reasoning(self):
