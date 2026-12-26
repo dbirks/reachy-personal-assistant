@@ -111,6 +111,10 @@ class SemanticIgnoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(IGNORE_SENTINEL, SEMANTIC_IGNORE_INSTRUCTION)
         self.assertTrue(SEMANTIC_IGNORE_INSTRUCTION.strip())
 
+    def test_instruction_mentions_camera_looking_cue(self):
+        self.assertIn("looking=yes", SEMANTIC_IGNORE_INSTRUCTION)
+        self.assertIn("camera", SEMANTIC_IGNORE_INSTRUCTION)
+
 
 class FormatRoomCuesTests(unittest.TestCase):
     def test_known_cues_are_compact_and_deterministic(self):

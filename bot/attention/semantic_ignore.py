@@ -32,7 +32,11 @@ SEMANTIC_IGNORE_INSTRUCTION = (
     "especially when room cues show the speaker is not facing you and no recent "
     "conversation is active, reply with ONLY the exact token [IGNORE] and no other "
     "words. Otherwise answer normally, including casual address forms such as "
-    "'hey robot' or 'buddy' and follow-ups to your previous turn."
+    "'hey robot' or 'buddy' and follow-ups to your previous turn. "
+    "Your built-in camera tracks faces and provides the [room: looking=yes/no, ...] "
+    "cues: when looking=yes, you can see that the user is in front of you looking "
+    "at you (never claim you lack eyes or a camera; only note if you cannot "
+    "inspect fine visual details)."
 )
 
 IgnoreState = Literal["undecided", "passthrough", "suppressing"]
