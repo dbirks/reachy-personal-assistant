@@ -61,6 +61,7 @@ register_async_tools = None
 SpeakerVolumeController = None
 NaturalPauseResultInjector = None
 AttentionGateProcessor = None
+SleepGateProcessor = None
 UsbCameraGazeProvider = None
 RoomCueAnnotatorProcessor = None
 SemanticIgnoreProcessor = None
@@ -98,6 +99,7 @@ class BuiltPipeline:
     semantic_ignore: Any | None = None
     gaze_provider: Any | None = None
     doa_provider: Any | None = None
+    sleep_gate: Any | None = None
 
 
 def _load(name: str, *module_names: str) -> Any:
@@ -629,6 +631,7 @@ def build_pipeline(
     async_tools_active = async_tools_requested and supports_register
     tools_schema = None
     volume_ctrl = None
+    sleep_gate = None
     if async_tools_active:
         include_vision = bool(
             getattr(getattr(config, "robot", None), "camera_enabled", False)
@@ -643,6 +646,30 @@ def build_pipeline(
             volume_ctrl = _load(
                 "SpeakerVolumeController", "tools.volume_tool", "bot.tools.volume_tool"
             )()
+
+        def on_sleep() -> None:
+            """Tuck Reachy's head down; ignore services without sleep support."""
+            set_sleeping = getattr(reachy_service, "set_sleeping", None)
+            if callable(set_sleeping):
+                set_sleeping(True)
+
+        def on_wake() -> None:
+            """Restore Reachy's awake pose when the wake phrase is heard."""
+            set_sleeping = getattr(reachy_service, "set_sleeping", None)
+            if callable(set_sleeping):
+                set_sleeping(False)
+
+        sleep_cls = _load(
+            "SleepGateProcessor",
+            "attention.sleep_gate",
+            "bot.attention.sleep_gate",
+        )
+        sleep_gate = sleep_cls(
+            **_supported_kwargs(
+                sleep_cls, {"on_sleep": on_sleep, "on_wake": on_wake}
+            )
+        )
+        schema_kwargs["include_sleep"] = True
         schema_builder = _load(
             "build_async_tools_schema", "tools.async_tools", "bot.tools.async_tools"
         )
@@ -771,6 +798,8 @@ def build_pipeline(
         register_kwargs: dict[str, Any] = {}
         if volume_ctrl is not None:
             register_kwargs["volume_handler"] = volume_ctrl.adjust
+        if sleep_gate is not None:
+            register_kwargs["sleep_handler"] = sleep_gate.enter_sleep
         register_tools(
             llm,
             job_manager,
@@ -788,6 +817,10 @@ def build_pipeline(
         processors.append(rtvi)
     processors.append(telemetry)
     processors.append(stt)
+    if sleep_gate is not None:
+        # Sleep gating must sit directly after STT so background TV/YouTube
+        # transcripts are dropped before any attention or aggregator logic.
+        processors.append(sleep_gate)
     if room_cue_annotator is not None:
         processors.append(room_cue_annotator)
     if attention_gate is not None:
@@ -879,6 +912,7 @@ def build_pipeline(
         semantic_ignore=semantic_ignore,
         gaze_provider=gaze_provider,
         doa_provider=doa_provider,
+        sleep_gate=sleep_gate,
     )
     # Keep convenient handles for entrypoints without expanding the public
     # dataclass contract.

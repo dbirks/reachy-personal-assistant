@@ -9,7 +9,7 @@ import unittest
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
@@ -18,6 +18,7 @@ from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from telemetry.turn_metrics import TurnTelemetryProcessor
+from attention.sleep_gate import SleepGateProcessor
 from turn.backchannel import BackchannelReactionProcessor
 from turn.spoken_backchannel import SpokenBackchannelProcessor
 
@@ -50,6 +51,7 @@ class FakeReachyService:
     def __init__(self):
         self.connected = True
         self.disconnected = False
+        self.sleeping = []
 
     def disconnect(self):
         self.disconnected = True
@@ -60,6 +62,9 @@ class FakeReachyService:
 
     def set_listening_pose(self, listening=True):
         pass
+
+    def set_sleeping(self, sleeping):
+        self.sleeping.append(bool(sleeping))
 
     def trigger_backchannel_nod(self):
         return True
@@ -253,9 +258,10 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             built = self.build(
                 enable_async_tools=True, job_manager=manager
             )
-        register.assert_called_once_with(self.llm, manager)
+        register.assert_called_once_with(self.llm, manager, sleep_handler=ANY)
         injector.assert_called_once_with(manager, context=built.context)
         self.assertIs(built.job_manager, manager)
+        self.assertIsNotNone(built.sleep_gate)
         self.assertIn(built.result_injector, self.processor_sequence(built))
 
         self.config.llm.provider = "mock"
@@ -263,6 +269,7 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             mock_built = self.build(enable_async_tools=True)
         mock_register.assert_not_called()
         self.assertIsNone(mock_built.job_manager)
+        self.assertIsNone(mock_built.sleep_gate)
 
     async def test_default_openai_llm_advertises_background_web_search(self):
         self.config.llm.provider = "openai"
@@ -375,6 +382,64 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             [{"role": "user", "content": "accepted"}],
         )
 
+    async def test_sleep_gate_sits_after_stt_and_toggles_reachy(self):
+        # Natural-profile wiring: openai LLM, tools enabled, registerable LLM.
+        self.config.attention.mode = "natural"
+        self.config.attention.use_daemon_gaze = False
+        self.config.robot.mode = "robot"
+        self.config.llm.provider = "openai"
+        self.config.tools.enabled = True
+        self.config.tools.backend_provider = "mock"
+        self.llm.register_function = Mock()
+        room_cue = MarkerProcessor("room-cue")
+        semantic_ignore = MarkerProcessor("semantic-ignore")
+        manager = SimpleNamespace(cancel_all=AsyncMock())
+        with (
+            patch.object(
+                factory, "RoomCueAnnotatorProcessor", Mock(return_value=room_cue)
+            ),
+            patch.object(
+                factory, "SemanticIgnoreProcessor", Mock(return_value=semantic_ignore)
+            ),
+            patch.object(
+                factory, "BackgroundJobManager", Mock(return_value=manager)
+            ),
+            patch.object(
+                factory, "make_mock_slow_runner", Mock(return_value=object())
+            ),
+        ):
+            built = self.build()
+
+        processors = self.processor_sequence(built)
+        self.assertIsInstance(built.sleep_gate, SleepGateProcessor)
+        stt_index = processors.index(self.stt)
+        # Sleep gating drops transcripts immediately after STT, before any
+        # room-cue annotation or the user aggregator sees them.
+        self.assertIs(processors[stt_index + 1], built.sleep_gate)
+        self.assertIs(processors[stt_index + 2], room_cue)
+        self.assertIs(processors[stt_index + 3], built.context_aggregator.user())
+        self.assertIn(
+            "go_to_sleep",
+            {tool.name for tool in built.context.tools.standard_tools},
+        )
+
+        registrations = {
+            call.args[0]: call for call in self.llm.register_function.call_args_list
+        }
+        self.assertIn("go_to_sleep", registrations)
+        self.assertFalse(
+            registrations["go_to_sleep"].kwargs["cancel_on_interruption"]
+        )
+        callback = AsyncMock()
+        params = SimpleNamespace(arguments={}, result_callback=callback)
+        await registrations["go_to_sleep"].args[1](params)
+        self.assertEqual(callback.await_args.args[0]["status"], "sleeping")
+        self.assertEqual(self.reachy.sleeping, [True])
+
+        self.assertTrue(built.sleep_gate.wake_up())
+        self.assertEqual(self.reachy.sleeping, [True, False])
+        self.assertFalse(built.sleep_gate.wake_up())
+
     async def test_tools_config_auto_wires_schema_injector_and_cleanup(self):
         self.config.llm.provider = "openai"
         self.llm.register_function = Mock()
@@ -405,7 +470,7 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("describe_camera_view", {
             tool.name for tool in built.context.tools.standard_tools
         })
-        register.assert_called_once_with(self.llm, manager)
+        register.assert_called_once_with(self.llm, manager, sleep_handler=ANY)
         injector.assert_called_once_with(manager, context=built.context)
         self.assertIn(built.result_injector, self.processor_sequence(built))
         self.assertFalse([

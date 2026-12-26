@@ -637,6 +637,65 @@ class VolumeToolTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class SleepToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_schema_includes_go_to_sleep_only_when_requested(self) -> None:
+        schema = build_async_tools_schema(include_sleep=True)
+        sleep_schema = next(
+            tool for tool in schema.standard_tools if tool.name == "go_to_sleep"
+        )
+        self.assertEqual(sleep_schema.properties, {})
+        self.assertEqual(sleep_schema.required, [])
+        self.assertIn("sleep mode", sleep_schema.description)
+        self.assertIn("Hey Reachy, wake up", sleep_schema.description)
+        # The default schema must stay unchanged for existing callers/tests.
+        default_names = {
+            tool.name for tool in build_async_tools_schema().standard_tools
+        }
+        self.assertNotIn("go_to_sleep", default_names)
+
+    async def test_registration_calls_sync_sleep_handler_and_returns_dict(self) -> None:
+        calls = []
+
+        def sleep_handler():
+            calls.append(True)
+            return {"status": "sleeping", "message": "tucking head down"}
+
+        llm = FakeLLM()
+        register_async_tools(llm, object(), sleep_handler=sleep_handler)
+        registration = llm.registrations["go_to_sleep"]
+        self.assertFalse(registration["cancel_on_interruption"])
+        callback = AsyncMock()
+        params = SimpleNamespace(arguments={}, result_callback=callback)
+        await registration["handler"](params)
+        self.assertEqual(calls, [True])
+        self.assertEqual(
+            callback.await_args.args[0],
+            {"status": "sleeping", "message": "tucking head down"},
+        )
+
+    async def test_handler_supports_awaitable_and_non_dict_returns(self) -> None:
+        async def async_sleep():
+            return None
+
+        llm = FakeLLM()
+        register_async_tools(llm, object(), sleep_handler=async_sleep)
+        callback = AsyncMock()
+        params = SimpleNamespace(arguments={}, result_callback=callback)
+        await llm.registrations["go_to_sleep"]["handler"](params)
+        self.assertEqual(callback.await_args.args[0], {"status": "sleeping"})
+
+    async def test_failing_sleep_handler_reports_error_status(self) -> None:
+        def broken():
+            raise RuntimeError("servo jam")
+
+        llm = FakeLLM()
+        register_async_tools(llm, object(), sleep_handler=broken)
+        callback = AsyncMock()
+        params = SimpleNamespace(arguments={}, result_callback=callback)
+        await llm.registrations["go_to_sleep"]["handler"](params)
+        self.assertEqual(callback.await_args.args[0]["status"], "error")
+
+
 class VisionToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_or_missing_camera_does_not_capture(self) -> None:
         calls = 0

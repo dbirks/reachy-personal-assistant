@@ -37,9 +37,11 @@ ASYNC_WEB_TOOLS_INSTRUCTION = (
 
 
 def build_async_tools_schema(
-    include_vision: bool = False, include_volume: bool = False
+    include_vision: bool = False,
+    include_volume: bool = False,
+    include_sleep: bool = False,
 ) -> ToolsSchema:
-    """Describe background, vision, and optional speaker-volume tools."""
+    """Describe background, vision, volume, and optional sleep tools."""
     functions = [
         FunctionSchema(
             name="delegate_background_task",
@@ -125,6 +127,21 @@ def build_async_tools_schema(
                 required=["action"],
             )
         )
+    if include_sleep:
+        functions.append(
+            FunctionSchema(
+                name="go_to_sleep",
+                description=(
+                    "Put Reachy into sleep mode so it tucks its head down and "
+                    "ignores all background room, TV, and YouTube audio until "
+                    "the user explicitly says 'Hey Reachy, wake up'. Call this "
+                    "whenever the user tells Reachy to go to sleep, take a nap, "
+                    "or sleep while they watch YouTube or TV."
+                ),
+                properties={},
+                required=[],
+            )
+        )
     return ToolsSchema(standard_tools=functions)
 
 
@@ -138,6 +155,7 @@ def register_async_tools(
     *,
     vision_handler: Callable[[str], Awaitable[str]] | None = None,
     volume_handler: Callable[..., Any] | None = None,
+    sleep_handler: Callable[[], Any] | None = None,
 ) -> None:
     """Register tools whose work survives user barge-in."""
 
@@ -227,6 +245,25 @@ def register_async_tools(
                 )
 
         registrations.append(("adjust_speaker_volume", volume))
+
+    if sleep_handler is not None:
+
+        async def sleep(params: FunctionCallParams) -> None:
+            try:
+                result = sleep_handler()
+                if inspect.isawaitable(result):
+                    result = await result
+                if isinstance(result, dict):
+                    await _result(params, result)
+                else:
+                    await _result(params, {"status": "sleeping"})
+            except Exception:
+                await _result(
+                    params,
+                    {"status": "error", "error": "Sleep transition failed."},
+                )
+
+        registrations.append(("go_to_sleep", sleep))
 
     for name, handler in registrations:
         llm.register_function(name, handler, cancel_on_interruption=False)
