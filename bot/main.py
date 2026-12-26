@@ -198,14 +198,35 @@ async def run_reachy(config: Any, runner_args: RunnerArguments | None = None) ->
             "services.pipewire_media",
             "bot.services.pipewire_media",
         )
-    service = service_cls(
-        mode=robot.mode,
-        host=robot.host,
-        port=robot.port,
-        media_backend="no_media" if use_pipewire else robot.media_backend,
+    attention = getattr(config, "attention", None)
+    room_providers_needed = robot.mode != "mock" and (
+        getattr(robot, "enable_gaze_tracking", False)
+        or getattr(attention, "use_usb_camera_gaze", False)
+        or getattr(attention, "use_doa", False)
     )
+    gaze_provider = None
+    doa_provider = None
+    service_kwargs = {
+        "mode": robot.mode,
+        "host": robot.host,
+        "port": robot.port,
+        "media_backend": "no_media" if use_pipewire else robot.media_backend,
+    }
+    if room_providers_needed:
+        gaze_provider, doa_provider = factory._make_room_providers(config)
+        service_kwargs.update(
+            enable_gaze_tracking=bool(
+                getattr(robot, "enable_gaze_tracking", False)
+            ),
+            gaze_provider=gaze_provider,
+            doa_provider=doa_provider,
+        )
     pipewire_media = None
+    service = None
     try:
+        service = service_cls(
+            **factory._supported_kwargs(service_cls, service_kwargs)
+        )
         connected = await _maybe_await(service.connect())
         if connected is False:
             raise RuntimeError("Reachy daemon connection failed")
@@ -245,13 +266,25 @@ async def run_reachy(config: Any, runner_args: RunnerArguments | None = None) ->
             ),
             environ=os.environ,
             reachy_service=service,
+            gaze_provider=gaze_provider,
+            doa_provider=doa_provider,
         )
         _wire_transport_events(transport, built)
         await factory.run_built_pipeline(built)
     finally:
-        if pipewire_media is not None:
-            pipewire_media.close()
-        await _disconnect_reachy(service)
+        try:
+            if pipewire_media is not None:
+                pipewire_media.close()
+        finally:
+            close = getattr(gaze_provider, "close", None)
+            if callable(close):
+                try:
+                    await _maybe_await(close())
+                except Exception as exc:
+                    logger.warning(
+                        f"Gaze provider cleanup failed ({type(exc).__name__})"
+                    )
+            await _disconnect_reachy(service)
 
 
 def create_parser() -> argparse.ArgumentParser:

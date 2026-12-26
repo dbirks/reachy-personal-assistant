@@ -60,6 +60,11 @@ ASYNC_WEB_TOOLS_INSTRUCTION = None
 register_async_tools = None
 NaturalPauseResultInjector = None
 AttentionGateProcessor = None
+UsbCameraGazeProvider = None
+RoomCueAnnotatorProcessor = None
+SemanticIgnoreProcessor = None
+SEMANTIC_IGNORE_INSTRUCTION = None
+prune_ignored_turn_from_context = None
 ReachyDaemonGazeProvider = None
 ReachyDoAProvider = None
 SpokenBackchannelProcessor = None
@@ -88,6 +93,10 @@ class BuiltPipeline:
     attention_gate: Any | None = None
     audio_in_filter: Any | None = None
     spoken_backchannel: Any | None = None
+    room_cue_annotator: Any | None = None
+    semantic_ignore: Any | None = None
+    gaze_provider: Any | None = None
+    doa_provider: Any | None = None
 
 
 def _load(name: str, *module_names: str) -> Any:
@@ -221,46 +230,69 @@ def _config_resolver(name: str) -> Any:
     return _load(name, "config", "bot.config")
 
 
-def _make_attention_gate(config: Any) -> Any:
+def _make_room_providers(
+    config: Any, *, gaze_provider: Any = None, doa_provider: Any = None
+) -> tuple[Any | None, Any | None]:
+    """Create room inputs without starting hardware or opening a camera."""
+    attention = getattr(config, "attention", None)
+    robot = getattr(config, "robot", None)
+    robot_mode = getattr(robot, "mode", "mock")
+    if gaze_provider is None:
+        if (
+            getattr(attention, "use_usb_camera_gaze", False)
+            and robot_mode != "mock"
+        ):
+            provider_cls = _load(
+                "UsbCameraGazeProvider",
+                "attention.usb_camera_gaze",
+                "bot.attention.usb_camera_gaze",
+            )
+            gaze_provider = provider_cls()
+        elif (
+            getattr(attention, "use_daemon_gaze", False)
+            and robot_mode != "mock"
+        ):
+            provider_cls = _load(
+                "ReachyDaemonGazeProvider",
+                "attention.gaze_source",
+                "bot.attention.gaze_source",
+            )
+            gaze_provider = provider_cls(
+                host=getattr(robot, "host", "localhost"),
+                port=getattr(robot, "port", 8000),
+            )
+    if doa_provider is None:
+        if (
+            getattr(attention, "use_doa", False)
+            and robot_mode == "robot"
+        ):
+            try:
+                provider_cls = _load(
+                    "ReachyDoAProvider",
+                    "attention.doa_source",
+                    "bot.attention.doa_source",
+                )
+                doa_provider = provider_cls()
+            except Exception as exc:
+                logger.warning(
+                    f"DoA input unavailable ({type(exc).__name__}); "
+                    "continuing without DoA"
+                )
+    return gaze_provider, doa_provider
+
+
+def _make_attention_gate(
+    config: Any, *, gaze_provider: Any = None, doa_provider: Any = None
+) -> Any:
     """Build the optional transcript gate without importing it in open mode."""
     attention = getattr(config, "attention", None)
     mode = getattr(attention, "mode", "open") or "open"
     if mode == "open":
         return None
 
-    robot = getattr(config, "robot", None)
-    gaze_provider = None
-    if (
-        getattr(attention, "use_daemon_gaze", False)
-        and getattr(robot, "mode", "mock") != "mock"
-    ):
-        provider_cls = _load(
-            "ReachyDaemonGazeProvider",
-            "attention.gaze_source",
-            "bot.attention.gaze_source",
-        )
-        gaze_provider = provider_cls(
-            host=getattr(robot, "host", "localhost"),
-            port=getattr(robot, "port", 8000),
-        )
-
-    doa_provider = None
-    if (
-        getattr(attention, "use_doa", False)
-        and getattr(robot, "mode", "mock") == "robot"
-    ):
-        try:
-            provider_cls = _load(
-                "ReachyDoAProvider",
-                "attention.doa_source",
-                "bot.attention.doa_source",
-            )
-            doa_provider = provider_cls()
-        except Exception as exc:
-            logger.warning(
-                f"DoA input unavailable ({type(exc).__name__}); continuing without DoA"
-            )
-
+    gaze_provider, doa_provider = _make_room_providers(
+        config, gaze_provider=gaze_provider, doa_provider=doa_provider
+    )
     gate_cls = _load(
         "AttentionGateProcessor",
         "attention.attention_gate",
@@ -414,15 +446,23 @@ def _attach_audio_in_filter(
             return
 
 
-def _make_reachy_service(config: Any) -> Any:
+def _make_reachy_service(
+    config: Any, *, gaze_provider: Any = None, doa_provider: Any = None
+) -> Any:
     cls = _load("ReachyService", *_project_modules("reachy_service"))
     robot = config.robot
-    return cls(
-        mode=robot.mode,
-        host=robot.host,
-        port=robot.port,
-        media_backend=robot.media_backend,
-    )
+    kwargs = {
+        "mode": robot.mode,
+        "host": robot.host,
+        "port": robot.port,
+        "media_backend": robot.media_backend,
+        "enable_gaze_tracking": bool(
+            getattr(robot, "enable_gaze_tracking", False)
+        ),
+        "gaze_provider": gaze_provider,
+        "doa_provider": doa_provider,
+    }
+    return cls(**_supported_kwargs(cls, kwargs))
 
 
 def _make_wobbler(service: Any) -> Any:
@@ -479,6 +519,8 @@ def build_pipeline(
     reachy_service: Any = None,
     enable_async_tools: bool = False,
     job_manager: Any = None,
+    gaze_provider: Any = None,
+    doa_provider: Any = None,
 ) -> BuiltPipeline:
     """Construct a Pipecat 1.19 worker pipeline from a bot configuration."""
     env = os.environ if environ is None else environ
@@ -510,22 +552,42 @@ def build_pipeline(
         config.llm.provider == "openai"
         and (enable_async_tools or job_manager is not None or tools_enabled)
     )
+    attention_mode = getattr(
+        getattr(config, "attention", None), "mode", "open"
+    ) or "open"
+    llm_config = config.llm
     if llm is None:
-        llm_config = config.llm
+        instructions: list[str] = []
         if async_tools_requested and (
             bool(getattr(tools_cfg, "enable_web_search", True))
             or enable_async_tools
             or job_manager is not None
         ):
-            instruction = _load(
-                "ASYNC_WEB_TOOLS_INSTRUCTION",
-                "tools.async_tools",
-                "bot.tools.async_tools",
+            instructions.append(
+                _load(
+                    "ASYNC_WEB_TOOLS_INSTRUCTION",
+                    "tools.async_tools",
+                    "bot.tools.async_tools",
+                )
             )
+        if attention_mode == "natural":
+            instructions.append(
+                _load(
+                    "SEMANTIC_IGNORE_INSTRUCTION",
+                    "attention.semantic_ignore",
+                    "bot.attention.semantic_ignore",
+                )
+            )
+        if instructions:
             system_prompt = getattr(config.llm, "system_prompt", "") or ""
             prompt = system_prompt
-            if instruction not in system_prompt:
-                prompt = f"{system_prompt}\n\n{instruction}"
+            for instruction in instructions:
+                if instruction not in prompt:
+                    prompt = (
+                        f"{prompt}\n\n{instruction}"
+                        if prompt
+                        else instruction
+                    )
             llm_config = _shallow_copy_config(
                 config.llm, system_prompt=prompt
             )
@@ -534,8 +596,16 @@ def build_pipeline(
             api_key=resolve_key(config.llm.api_key_env, env),
             base_url=resolve_url(config.llm.base_url, env),
         )
+    if attention_mode != "open" or bool(
+        getattr(getattr(config, "robot", None), "enable_gaze_tracking", False)
+    ):
+        gaze_provider, doa_provider = _make_room_providers(
+            config, gaze_provider=gaze_provider, doa_provider=doa_provider
+        )
     if reachy_service is None:
-        reachy_service = _make_reachy_service(config)
+        reachy_service = _make_reachy_service(
+            config, gaze_provider=gaze_provider, doa_provider=doa_provider
+        )
 
     turn_result = build_turn_components(config.turn, return_bundle=True)
     if hasattr(turn_result, "vad_analyzer"):
@@ -572,9 +642,42 @@ def build_pipeline(
     else:
         # The deterministic mock consumes the initial system message directly.
         context = LLMContext(
-            [{"role": "system", "content": config.llm.system_prompt}]
+            [{
+                "role": "system",
+                "content": getattr(
+                    llm_config, "system_prompt", config.llm.system_prompt
+                ),
+            }]
         )
-    attention_gate = _make_attention_gate(config)
+    attention_gate = None
+    room_cue_annotator = None
+    semantic_ignore = None
+    if attention_mode == "natural":
+        room_cue_cls = _load(
+            "RoomCueAnnotatorProcessor",
+            "attention.natural_gate",
+            "bot.attention.natural_gate",
+        )
+        room_cue_annotator = room_cue_cls(
+            gaze_provider=gaze_provider, doa_provider=doa_provider
+        )
+        prune = _load(
+            "prune_ignored_turn_from_context",
+            "attention.natural_gate",
+            "bot.attention.natural_gate",
+        )
+        semantic_cls = _load(
+            "SemanticIgnoreProcessor",
+            "attention.semantic_ignore",
+            "bot.attention.semantic_ignore",
+        )
+        semantic_ignore = semantic_cls(
+            on_turn_ignored=lambda: prune(context)
+        )
+    elif attention_mode != "open":
+        attention_gate = _make_attention_gate(
+            config, gaze_provider=gaze_provider, doa_provider=doa_provider
+        )
     # Pipecat's default EmptyUserTurnConfig re-prompts the LLM whenever a
     # stray VAD blip yields an empty user turn, which loops forever on
     # residual TTS/echo tails.  Disable that recovery entirely.
@@ -662,9 +765,13 @@ def build_pipeline(
         processors.append(rtvi)
     processors.append(telemetry)
     processors.append(stt)
+    if room_cue_annotator is not None:
+        processors.append(room_cue_annotator)
     if attention_gate is not None:
         processors.append(attention_gate)
     processors.extend([context_aggregator.user(), llm])
+    if semantic_ignore is not None:
+        processors.append(semantic_ignore)
     if config.llm.provider != "mock":
         sanitizer_cls = _load(
             "SpokenTextSanitizerProcessor", *_project_modules("chat_llm")
@@ -745,6 +852,10 @@ def build_pipeline(
         attention_gate=attention_gate,
         audio_in_filter=audio_in_filter,
         spoken_backchannel=spoken_backchannel,
+        room_cue_annotator=room_cue_annotator,
+        semantic_ignore=semantic_ignore,
+        gaze_provider=gaze_provider,
+        doa_provider=doa_provider,
     )
     # Keep convenient handles for entrypoints without expanding the public
     # dataclass contract.
@@ -778,6 +889,18 @@ async def run_built_pipeline(built: BuiltPipeline) -> None:
     whisker_server = getattr(built, "whisker_server", None)
     if whisker_server is not None:
         workers.append(whisker_server)
+    gaze_provider = getattr(built, "gaze_provider", None)
+    start = getattr(gaze_provider, "start", None)
+    if callable(start):
+        try:
+            result = start()
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:
+            logger.warning(
+                f"Gaze provider startup unavailable ({type(exc).__name__}); "
+                "continuing without gaze input"
+            )
     try:
         await _warm_spoken_backchannel(built)
         await built.runner.add_workers(*workers)
@@ -792,4 +915,17 @@ async def run_built_pipeline(built: BuiltPipeline) -> None:
                     if inspect.isawaitable(result):
                         await result
         finally:
-            _export_telemetry(built)
+            try:
+                _export_telemetry(built)
+            finally:
+                close = getattr(gaze_provider, "close", None)
+                if callable(close):
+                    try:
+                        result = close()
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception as exc:
+                        logger.warning(
+                            "Gaze provider cleanup failed "
+                            f"({type(exc).__name__})"
+                        )

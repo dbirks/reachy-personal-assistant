@@ -128,7 +128,8 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
     def build(
         self, *, config=None, euphon=None, whisker_cls=None, worker_cls=None,
         rtvi_enabled=None, enable_async_tools=False, job_manager=None,
-        turn_bundle=None, use_default_llm=False,
+        turn_bundle=None, use_default_llm=False, gaze_provider=None,
+        doa_provider=None,
     ):
         config = config or self.config
         patches = [patch.object(factory, "ReachyWobblerProcessor", FakeWobbler)]
@@ -165,6 +166,8 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             environ={},
             enable_async_tools=enable_async_tools,
             job_manager=job_manager,
+            gaze_provider=gaze_provider,
+            doa_provider=doa_provider,
         )
 
     @staticmethod
@@ -292,6 +295,85 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             if tool.name == "delegate_background_task"
         )
         self.assertIn("web search", delegate.description)
+
+    async def test_natural_mode_wires_room_cues_semantic_ignore_and_pruning(self):
+        self.config.attention.mode = "natural"
+        self.config.attention.use_usb_camera_gaze = True
+        self.config.attention.use_doa = True
+        self.config.robot.mode = "robot"
+        self.config.llm.provider = "openai"
+        self.config.tools.enabled = True
+        self.config.llm.system_prompt = "original prompt"
+        original_prompt = self.config.llm.system_prompt
+        gaze_provider = object()
+        doa_provider = object()
+        room_cue = MarkerProcessor("room-cue")
+        semantic_ignore = MarkerProcessor("semantic-ignore")
+        default_llm = MarkerProcessor("default-llm")
+        captured = {}
+
+        def capture_build(config, *, api_key, base_url):
+            captured["config"] = config
+            return default_llm
+
+        with (
+            patch.object(
+                factory, "RoomCueAnnotatorProcessor",
+                Mock(return_value=room_cue),
+            ) as room_cls,
+            patch.object(
+                factory, "SemanticIgnoreProcessor",
+                Mock(return_value=semantic_ignore),
+            ) as semantic_cls,
+            patch.object(
+                factory, "SEMANTIC_IGNORE_INSTRUCTION",
+                "natural ignore instruction",
+            ),
+            patch.object(
+                factory, "ASYNC_WEB_TOOLS_INSTRUCTION",
+                "async tools instruction",
+            ),
+            patch.object(factory, "build_llm", side_effect=capture_build),
+        ):
+            built = self.build(
+                use_default_llm=True,
+                gaze_provider=gaze_provider,
+                doa_provider=doa_provider,
+            )
+
+        processors = self.processor_sequence(built)
+        self.assertIsNone(built.attention_gate)
+        self.assertIs(built.room_cue_annotator, room_cue)
+        self.assertIs(built.semantic_ignore, semantic_ignore)
+        room_index = processors.index(room_cue)
+        self.assertEqual(processors[room_index - 1], self.stt)
+        self.assertIs(
+            processors[room_index + 1], built.context_aggregator.user()
+        )
+        self.assertEqual(
+            processors.index(semantic_ignore), processors.index(default_llm) + 1
+        )
+        self.assertLess(processors.index(semantic_ignore), processors.index(self.tts))
+        room_cls.assert_called_once_with(
+            gaze_provider=gaze_provider, doa_provider=doa_provider
+        )
+        prompt = captured["config"].system_prompt
+        self.assertIsNot(captured["config"], self.config.llm)
+        self.assertEqual(self.config.llm.system_prompt, original_prompt)
+        self.assertIn(original_prompt, prompt)
+        self.assertIn("natural ignore instruction", prompt)
+        self.assertIn("async tools instruction", prompt)
+
+        built.context.set_messages([
+            {"role": "user", "content": "accepted"},
+            {"role": "user", "content": "background TV"},
+            {"role": "assistant", "content": "[IGNORE]"},
+        ])
+        semantic_cls.call_args.kwargs["on_turn_ignored"]()
+        self.assertEqual(
+            built.context.messages,
+            [{"role": "user", "content": "accepted"}],
+        )
 
     async def test_tools_config_auto_wires_schema_injector_and_cleanup(self):
         self.config.llm.provider = "openai"
@@ -572,6 +654,30 @@ class EntrypointTests(unittest.IsolatedAsyncioTestCase):
         collector.export_json.assert_called_once_with(export_path)
         export_path.parent.mkdir.assert_called_once_with(parents=True, exist_ok=True)
 
+    async def test_run_built_pipeline_manages_gaze_provider_on_failure(self):
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                gaze_provider = SimpleNamespace(start=Mock(), close=Mock())
+                runner = SimpleNamespace(
+                    add_workers=AsyncMock(),
+                    run=AsyncMock(
+                        side_effect=RuntimeError("stop") if failure else None
+                    ),
+                )
+                built = SimpleNamespace(
+                    worker=object(),
+                    whisker_server=None,
+                    runner=runner,
+                    gaze_provider=gaze_provider,
+                )
+                if failure:
+                    with self.assertRaisesRegex(RuntimeError, "stop"):
+                        await factory.run_built_pipeline(built)
+                else:
+                    await factory.run_built_pipeline(built)
+                gaze_provider.start.assert_called_once_with()
+                gaze_provider.close.assert_called_once_with()
+
     async def test_run_bot_disconnects_reachy_on_failure(self):
         service = FakeReachyService()
         built = SimpleNamespace(reachy_service=service)
@@ -707,6 +813,58 @@ class RunReachyPipewireTests(unittest.IsolatedAsyncioTestCase):
                 await main.run_reachy(config, runner_args=None)
 
         media.close.assert_called_once_with()
+        service.disconnect.assert_awaited_once()
+
+    async def test_natural_reachy_shares_room_providers_and_closes(self):
+        config = BotConfig()
+        config.robot.mode = "robot"
+        config.robot.media_backend = "local"
+        config.robot.enable_gaze_tracking = True
+        config.attention.mode = "natural"
+        config.attention.use_usb_camera_gaze = True
+        config.attention.use_doa = True
+        gaze_provider = SimpleNamespace(close=Mock())
+        doa_provider = object()
+        media = object()
+        service = SimpleNamespace(
+            connect=AsyncMock(return_value=True),
+            disconnect=AsyncMock(),
+            robot=SimpleNamespace(media=media),
+        )
+        transport = SimpleNamespace()
+        built = SimpleNamespace(worker=SimpleNamespace())
+        service_cls = Mock(return_value=service)
+        transport_cls = Mock(return_value=transport)
+        loaders = self._loaders(service_cls, transport_cls)
+        with (
+            patch.object(
+                factory, "_load", side_effect=lambda name, *a, **k: loaders[name]
+            ),
+            patch.object(
+                factory, "_make_room_providers",
+                return_value=(gaze_provider, doa_provider),
+            ) as make_room,
+            patch.object(factory, "build_pipeline", return_value=built) as build_mock,
+            patch.object(factory, "run_built_pipeline", AsyncMock()),
+            patch.object(main, "_wire_transport_events"),
+        ):
+            await main.run_reachy(config, runner_args=None)
+
+        make_room.assert_called_once_with(config)
+        service_cls.assert_called_once_with(
+            mode=config.robot.mode,
+            host=config.robot.host,
+            port=config.robot.port,
+            media_backend="local",
+            enable_gaze_tracking=True,
+            gaze_provider=gaze_provider,
+            doa_provider=doa_provider,
+        )
+        self.assertIs(
+            build_mock.call_args.kwargs["gaze_provider"], gaze_provider
+        )
+        self.assertIs(build_mock.call_args.kwargs["doa_provider"], doa_provider)
+        gaze_provider.close.assert_called_once_with()
         service.disconnect.assert_awaited_once()
 
     async def test_non_pipewire_backend_keeps_sdk_media_unchanged(self):
