@@ -88,9 +88,39 @@ async def _disconnect_reachy(service: Any) -> None:
         await _maybe_await(service.disconnect())
 
 
+def _message_role(message: Any) -> Any:
+    if isinstance(message, dict):
+        return message.get("role")
+    return getattr(message, "role", None)
+
+
+def _should_autostart(built: factory.BuiltPipeline) -> bool:
+    """Whether a fresh client connection may immediately kick off the LLM.
+
+    Empty-context hallucination guard: prompting the LLM with no user
+    messages makes it invent a conversation (e.g. an apology about a report
+    that was never requested), so we only autostart when there is something
+    to say or a deterministic mock that consumes its initial system message.
+    When the attention gate is active we always wait for wake-word speech.
+    """
+    if getattr(built, "attention_gate", None) is not None:
+        return False
+    config = getattr(built, "config", None)
+    if getattr(getattr(config, "llm", None), "provider", None) == "mock":
+        return True
+    context = getattr(built, "context", None)
+    if context is None:
+        return True
+    messages = list(getattr(context, "messages", None) or [])
+    return any(_message_role(message) != "system" for message in messages)
+
+
 def _wire_transport_events(transport: BaseTransport, built: factory.BuiltPipeline) -> None:
     @transport.event_handler("on_client_connected")
     async def on_client_connected(_transport: Any, _client: Any = None) -> None:
+        if not _should_autostart(built):
+            logger.info("Client connected; waiting for the user to speak")
+            return
         logger.info("Client connected; starting the conversation")
         await built.worker.queue_frames([LLMRunFrame()])
 

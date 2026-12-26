@@ -19,15 +19,47 @@ from .gaze_source import GazeProvider
 
 LOGGER = logging.getLogger(__name__)
 
-DEFAULT_WAKE_NAMES = ("reachy", "hey reachy", "riki", "ricky", "richie", "reiki")
+DEFAULT_WAKE_NAMES = (
+    "reachy",
+    "hey reachy",
+    "riki",
+    "ricky",
+    "richie",
+    "ritchie",
+    "richy",
+    "reiki",
+    "reechy",
+    "reach you",
+)
+
+#: Runs of characters that are not word characters act as wake-name separators.
+_NON_WORD_RUN = re.compile(r"[^0-9a-z]+")
+
+
+def _normalize_for_wake(text: str) -> str:
+    """Lowercase *text* and collapse punctuation/whitespace into single spaces.
+
+    ASR often inserts punctuation where a wake name was split across words
+    (e.g. ``"Reach, you can hear me?"`` for ``"Reachy ..."`` or the alias
+    ``"reach you"``), so matching happens on this normalized form.
+    """
+    return _NON_WORD_RUN.sub(" ", text.lower()).strip()
 
 
 def contains_wake_name(
     text: str, wake_names: Sequence[str] = DEFAULT_WAKE_NAMES
 ) -> bool:
-    """Return whether *text* contains a complete, case-insensitive wake name."""
+    """Return whether *text* contains a complete, case-insensitive wake name.
+
+    Punctuation between words is treated as a word separator, so multi-word
+    aliases such as ``"reach you"`` match ``"Reach, you can hear me?"``.
+    """
+    normalized = _normalize_for_wake(text)
     for name in wake_names:
-        if name and re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, re.IGNORECASE):
+        needle = _normalize_for_wake(name)
+        if needle and re.search(
+            r"(?<!\w)" + re.escape(needle) + r"(?!\w)", normalized, re.IGNORECASE
+        ):
             return True
     return False
 

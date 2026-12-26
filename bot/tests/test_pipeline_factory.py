@@ -478,6 +478,49 @@ class EntrypointTests(unittest.IsolatedAsyncioTestCase):
         worker.cancel.assert_awaited_once()
         self.assertEqual(wobbler.reset_count, 1)
 
+    async def test_client_connected_waits_when_gate_active_or_context_empty(self):
+        async def connect(built) -> AsyncMock:
+            transport = DummyTransport()
+            transport._register_event_handler("on_client_connected")
+            worker = SimpleNamespace(queue_frames=AsyncMock(), cancel=AsyncMock())
+            built.worker = worker
+            main._wire_transport_events(transport, built)
+            await transport._event_handlers["on_client_connected"].handlers[0](None)
+            return worker.queue_frames
+
+        # Attention gate active -> wait for wake-word/user speech.
+        gated = SimpleNamespace(
+            attention_gate=object(), context=SimpleNamespace(messages=[])
+        )
+        queue_frames = await connect(gated)
+        queue_frames.assert_not_awaited()
+
+        # Empty OpenAI-style context -> no empty-context hallucination kickoff.
+        empty = SimpleNamespace(
+            attention_gate=None, context=SimpleNamespace(messages=[])
+        )
+        queue_frames = await connect(empty)
+        queue_frames.assert_not_awaited()
+
+        # System-only context on a real LLM -> still waits for the user.
+        system_only = SimpleNamespace(
+            attention_gate=None,
+            context=SimpleNamespace(messages=[{"role": "system", "content": "hi"}]),
+        )
+        queue_frames = await connect(system_only)
+        queue_frames.assert_not_awaited()
+
+        # Deterministic mock consumes its initial system message -> autostart.
+        mock_built = SimpleNamespace(
+            attention_gate=None,
+            config=SimpleNamespace(llm=SimpleNamespace(provider="mock")),
+            context=SimpleNamespace(
+                messages=[{"role": "system", "content": "hi"}]
+            ),
+        )
+        queue_frames = await connect(mock_built)
+        self.assertEqual(queue_frames.await_count, 1)
+
     async def test_whisker_worker_is_added_before_run(self):
         runner = SimpleNamespace(add_workers=AsyncMock(), run=AsyncMock())
         server = object()

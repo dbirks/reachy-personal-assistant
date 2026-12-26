@@ -95,6 +95,15 @@ class TestAttentionGate(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(contains_wake_name("reachyas are here"))
         self.assertFalse(contains_wake_name("background chatter"))
 
+    async def test_wake_name_matching_handles_punctuation_and_asr_variants(self):
+        # ASR split "Reachy" as "Reach, you" — the "reach you" alias must hit.
+        self.assertTrue(contains_wake_name("Reach, you can hear me?"))
+        self.assertTrue(contains_wake_name("Hey Ritchie, what's up?"))
+        self.assertTrue(contains_wake_name("Richy, come here"))
+        self.assertTrue(contains_wake_name("Reechy, are you there?"))
+        # Ordinary speech containing "reach" must not trip the gate.
+        self.assertFalse(contains_wake_name("Can you reach that shelf?"))
+
     async def test_wake_or_gaze_sticky_window_and_expiry(self):
         clock = FakeClock()
         gaze = StaticGazeProvider()

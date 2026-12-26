@@ -145,7 +145,11 @@ class AttentionConfig(_BaseConfig):
             "riki",
             "ricky",
             "richie",
+            "ritchie",
+            "richy",
             "reiki",
+            "reechy",
+            "reach you",
         ]
     )
     #: Seconds a wake word / gaze engagement keeps the assistant listening.
