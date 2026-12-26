@@ -399,7 +399,18 @@ class TestNewDefaults(unittest.TestCase):
         self.assertEqual(attention.mode, "open")
         self.assertEqual(
             attention.wake_names,
-            ["reachy", "hey reachy", "riki", "ricky", "richie", "reiki"],
+            [
+                "reachy",
+                "hey reachy",
+                "riki",
+                "ricky",
+                "richie",
+                "ritchie",
+                "richy",
+                "reiki",
+                "reechy",
+                "reach you",
+            ],
         )
         self.assertEqual(attention.engagement_window_secs, 20.0)
         self.assertTrue(attention.use_daemon_gaze)
