@@ -99,7 +99,11 @@ def make_openai_backend_runner(
                     "messages": current_messages,
                     "reasoning_effort": reasoning_effort,
                 }
-                if enable_web_search:
+                # Only offer the search tool while rounds remain; once the
+                # limit is reached the request omits "tools" entirely so the
+                # backend produces a normal synthesis completion instead of
+                # being tempted into another tool call.
+                if enable_web_search and tool_rounds < max_tool_rounds:
                     payload["tools"] = tools
                 try:
                     response = await client.post(
@@ -129,6 +133,9 @@ def make_openai_backend_runner(
                 if not enable_web_search or web_call is None:
                     return _extract_completion(response, api_key)
                 if tool_rounds >= max_tool_rounds:
+                    # Defensive fallback: "tools" is omitted at this point, so
+                    # a backend should never emit a tool call anymore. If it
+                    # somehow still does, fail loudly instead of looping.
                     raise RuntimeError("Background backend exceeded its web-search rounds.")
                 function = web_call["function"]
                 try:
@@ -165,6 +172,18 @@ def make_openai_backend_runner(
                     }
                 )
                 tool_rounds += 1
+                if enable_web_search and tool_rounds == max_tool_rounds:
+                    # Nudge the model once into a final spoken summary so it
+                    # does not emit tool-call syntax in plain text.
+                    current_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "You have reached the search limit. Summarize "
+                                "your answer now in 2-4 spoken sentences."
+                            ),
+                        }
+                    )
 
         if http_client is not None:
             return await run_with_client(http_client)

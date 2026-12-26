@@ -200,6 +200,68 @@ class BackgroundJobManagerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("Current information", requests[1]["messages"][-1]["content"])
 
+    async def test_openai_backend_runner_synthesizes_when_search_rounds_exhausted(self) -> None:
+        requests = []
+        search_calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            requests.append(payload)
+            if len(requests) <= 2:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": f"call-{len(requests)}",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "web_search",
+                                                "arguments": json.dumps(
+                                                    {"query": "first" if len(requests) == 1 else "second"}
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "Here is the synthesized answer."}}]}
+            )
+
+        async def search_fn(query: str):
+            search_calls.append(query)
+            return [SearchResult("Latest", "Current information", "https://example.com", "test")]
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            runner = make_openai_backend_runner(
+                "http://localhost:8000/v1",
+                "test-key",
+                "reasoning-test",
+                reasoning_effort="medium",
+                enable_web_search=True,
+                max_tool_rounds=2,
+                search_fn=search_fn,
+                http_client=client,
+            )
+            result = await runner("Find the latest news", "research")
+
+        self.assertEqual(result, "Here is the synthesized answer.")
+        self.assertEqual(search_calls, ["first", "second"])
+        self.assertEqual(len(requests), 3)
+        self.assertIn("tools", requests[0])
+        self.assertIn("tools", requests[1])
+        self.assertNotIn("tools", requests[2])
+
 
 class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_duckduckgo_html_is_normalized_and_formatted(self) -> None:
