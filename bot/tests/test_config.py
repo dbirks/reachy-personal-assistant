@@ -552,10 +552,10 @@ class TestTTSConfigCaesuraDefaults(unittest.TestCase):
         self.assertEqual(tts.speed, 1.0)
         self.assertTrue(tts.stream)
         self.assertEqual(tts.lang, "en")
-        self.assertEqual(tts.level, 1)
+        self.assertEqual(tts.level, 0)
         self.assertIsNone(tts.emotion)
-        self.assertIsNone(tts.strength)
-        self.assertIsNone(tts.text_strength)
+        self.assertEqual(tts.strength, 1.8)
+        self.assertEqual(tts.text_strength, 2.0)
         self.assertTrue(tts.expressive_tags)
         self.assertEqual(cfg.BotConfig().tts, tts)
 
@@ -576,7 +576,9 @@ class TestTTSConfigCaesuraDefaults(unittest.TestCase):
                 self.assertEqual(tts.voice, "grace", name)
                 self.assertTrue(tts.stream, name)
                 self.assertEqual(tts.lang, "en", name)
-                self.assertEqual(tts.level, 1, name)
+                self.assertEqual(tts.level, 0, name)
+                self.assertEqual(tts.strength, 1.8, name)
+                self.assertEqual(tts.text_strength, 2.0, name)
                 self.assertTrue(tts.expressive_tags, name)
                 self.assertIsNone(tts.base_url, name)
 
@@ -663,10 +665,10 @@ class TestTTSConfigCaesuraDefaults(unittest.TestCase):
         )
         self.assertTrue(loaded.tts.stream)
         self.assertEqual(loaded.tts.lang, "en")
-        self.assertEqual(loaded.tts.level, 1)
+        self.assertEqual(loaded.tts.level, 0)
         self.assertIsNone(loaded.tts.emotion)
-        self.assertIsNone(loaded.tts.strength)
-        self.assertIsNone(loaded.tts.text_strength)
+        self.assertEqual(loaded.tts.strength, 1.8)
+        self.assertEqual(loaded.tts.text_strength, 2.0)
         self.assertTrue(loaded.tts.expressive_tags)
 
 

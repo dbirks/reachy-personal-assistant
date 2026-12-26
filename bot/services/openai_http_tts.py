@@ -148,6 +148,20 @@ class OpenAIHttpTTSService(TTSService):
             payload["strength"] = effective_strength
         if self._text_strength is not None:
             payload["text_strength"] = self._text_strength
+        if any(
+            key in payload
+            for key in ("stream", "level", "emotion", "strength", "text_strength")
+        ):
+            logger.debug(
+                "TTS request params: model=%s voice=%s stream=%s level=%s emotion=%s strength=%s text_strength=%s",
+                self._model,
+                self._voice,
+                payload.get("stream", False),
+                payload.get("level"),
+                payload.get("emotion"),
+                payload.get("strength"),
+                payload.get("text_strength"),
+            )
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
         carry = b""
         yield TTSStartedFrame(context_id=context_id)

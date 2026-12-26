@@ -15,7 +15,9 @@ tts:
   sample_rate: 24000
   stream: true
   lang: en
-  level: 1
+  level: 0
+  strength: 1.8
+  text_strength: 2.0
   expressive_tags: true
 llm:
   provider: openai

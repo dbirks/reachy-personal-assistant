@@ -79,8 +79,8 @@ class TTSConfig(_BaseConfig):
 
     Defaults target Caesura 0.6B (v1.3) served behind an OpenAI-compatible
     ``/audio/speech`` endpoint: English female voice ``grace``, streaming on,
-    and the expressive-knob defaults (lively delivery, expressive tags) the
-    local model ships with. Endpoint and key always come from the environment.
+    and calm expressive-knob defaults with expressive tags. Endpoint and key
+    always come from the environment.
     """
 
     provider: Literal["mock", "openai_http", "kokoro"] = "mock"
@@ -94,10 +94,10 @@ class TTSConfig(_BaseConfig):
     stream: bool = True
     lang: str | None = "en"
     #: 0 = calm, 1 = lively, 2 = very lively (or None to omit).
-    level: int | None = Field(default=1, ge=0, le=2)
+    level: int | None = Field(default=0, ge=0, le=2)
     emotion: Literal["happy", "sad", "angry", "surprised", "fearful"] | None = None
-    strength: float | None = None
-    text_strength: float | None = None
+    strength: float | None = 1.8
+    text_strength: float | None = 2.0
     expressive_tags: bool = True
 
 

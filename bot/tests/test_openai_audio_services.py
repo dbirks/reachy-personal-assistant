@@ -281,6 +281,31 @@ class OpenAIHttpTTSTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_caesura_debug_logging_excludes_api_key(self):
+        def handler(request):
+            return httpx.Response(200, content=b"\x00\x00")
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(client.aclose)
+        api_key = "test-secret-key"
+        service = OpenAIHttpTTSService(
+            base_url="http://localhost:8000/v1",
+            api_key=api_key,
+            voice="test-voice",
+            level=1,
+            emotion="happy",
+            http_client=client,
+        )
+        with self.assertLogs("services.openai_http_tts", level="DEBUG") as logs:
+            await collect(service.run_tts("hello", "expression-log"))
+        output = "\n".join(logs.output)
+        self.assertIn(
+            "TTS request params: model=phonon-31m voice=test-voice "
+            "stream=False level=1 emotion=happy strength=None text_strength=None",
+            output,
+        )
+        self.assertNotIn(api_key, output)
+
     async def test_expression_frame_overrides_and_turn_boundaries_reset(self):
         payloads = []
 

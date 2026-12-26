@@ -19,17 +19,22 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 CAESURA_EMOTIONS: tuple[str, ...] = ("happy", "sad", "angry", "surprised", "fearful")
 
 EXPRESSIVE_TTS_INSTRUCTION: str = (
-    "Your voice engine naturally adds human pacing and tone from conversational "
-    "wording, so most everyday replies should have NO tag at all. When a moment "
-    "genuinely calls for a clear emotional coloring or energy shift, you may begin "
-    "your reply with a single compact leading bracket tag — e.g. [happy], [sad], "
-    "[angry], [surprised], [fearful], [calm], [lively], or a pair like [happy, lively] "
-    "or [sad, calm] — followed by a space and your spoken reply. Use tags sparingly "
-    "and only when emotionally appropriate (never on plain factual or neutral turns). "
-    "NEVER insert inline stage directions or action markers like *laughs*, *sighs*, "
-    "(chuckles), or [giggles] mid-sentence because the voice synthesizer will speak "
-    "them literally; instead convey feeling naturally through wording, contractions, "
-    "and conversational rhythm."
+    "Your voice engine (Caesura) naturally delivers a warm, human cadence from clean "
+    "conversational English, so most everyday replies should have NO tag at all. "
+    "Write natural spoken English with everyday contractions (I'm, don't, that's) and "
+    "short conversational clauses. Caesura treats ! as ., so express warmth or curiosity "
+    "through word choice and clause pacing rather than exclamation marks. Never write "
+    "literal filler words (um, uh, er), typed laughter (haha, lol), or inline stage "
+    "directions (*laughs*, (sighs), [chuckles]); Caesura handles its own subtle rhythm, "
+    "and written laughs or stage markers sound awkward or robotic. Use ONE optional "
+    "leading bracket tag sparingly only when the moment genuinely calls for a clear "
+    "shift in feeling or energy: [happy] for good news, celebrating, or a lighthearted "
+    "joke; [warm] or [lively] for extra casual conversational energy; [sad] or [gentle] "
+    "for empathy, bad news, or a sincere apology; [surprised] for a genuine plot twist "
+    "or astonishment; [calm] for serious, quiet, focused, or bedtime/sleep; [angry] or "
+    "[fearful] only for clearly appropriate dramatic or playful storytelling. You may "
+    "pair an emotion with energy (e.g. [happy, lively] or [sad, calm]), followed by a "
+    "space and your spoken reply. Never overuse tags on plain factual or neutral turns."
 )
 
 
@@ -49,10 +54,10 @@ _EMOTION_TOKENS: dict[str, tuple[str, int | None]] = {
     "angry": ("angry", None),
     "surprised": ("surprised", None),
     "fearful": ("fearful", None),
-    "excited": ("happy", 2),
-    "delighted": ("happy", 2),
-    "joyful": ("happy", 2),
-    "thrilled": ("happy", 2),
+    "excited": ("happy", 1),
+    "delighted": ("happy", 1),
+    "joyful": ("happy", 1),
+    "thrilled": ("happy", 1),
     "warm": ("happy", 1),
     "cheerful": ("happy", 1),
     "playful": ("happy", 1),
@@ -63,17 +68,17 @@ _EMOTION_TOKENS: dict[str, tuple[str, int | None]] = {
     "sympathetic": ("sad", 0),
     "sorry": ("sad", 0),
     "somber": ("sad", 0),
-    "frustrated": ("angry", 1),
-    "annoyed": ("angry", 1),
-    "stern": ("angry", 1),
-    "amazed": ("surprised", 2),
-    "astonished": ("surprised", 2),
-    "shocked": ("surprised", 2),
-    "curious": ("surprised", 2),
-    "worried": ("fearful", 1),
-    "anxious": ("fearful", 1),
-    "nervous": ("fearful", 1),
-    "scared": ("fearful", 1),
+    "frustrated": ("angry", 0),
+    "annoyed": ("angry", 0),
+    "stern": ("angry", 0),
+    "amazed": ("surprised", 1),
+    "astonished": ("surprised", 1),
+    "shocked": ("surprised", 1),
+    "curious": ("surprised", 1),
+    "worried": ("fearful", 0),
+    "anxious": ("fearful", 0),
+    "nervous": ("fearful", 0),
+    "scared": ("fearful", 0),
 }
 
 _LEVEL_TOKENS: dict[str, int] = {
@@ -88,12 +93,15 @@ _LEVEL_TOKENS: dict[str, int] = {
     "conversational": 1,
     "neutral": 1,
     "normal": 1,
+    "lively": 1,
+    "energetic": 1,
+    "enthusiastic": 1,
+    "chatty": 1,
     "level=1": 1,
     "level:1": 1,
-    "lively": 2,
-    "energetic": 2,
-    "enthusiastic": 2,
-    "chatty": 2,
+    "very_lively": 2,
+    "verylively": 2,
+    "thinking_out_loud": 2,
     "level=2": 2,
     "level:2": 2,
 }
@@ -122,7 +130,7 @@ def parse_expression_tag(tag_body: str) -> tuple[str | None, int | None] | None:
     elif emotion == "sad":
         level = 0
     elif emotion == "surprised":
-        level = 2
+        level = 1
     else:
         level = implicit_level
     return emotion, level
@@ -146,7 +154,8 @@ _STAGE_WORDS = (
 _STAGE_WORD_PATTERN = "|".join(re.escape(word) for word in _STAGE_WORDS)
 _STAGE_DIRECTION_RE = re.compile(
     rf"(?:\*\s*(?:{_STAGE_WORD_PATTERN})\s*\*"
-    rf"|\(\s*(?:{_STAGE_WORD_PATTERN})\s*\))",
+    rf"|\(\s*(?:{_STAGE_WORD_PATTERN})\s*\)"
+    rf"|\[\s*(?:{_STAGE_WORD_PATTERN})\s*\])",
     re.IGNORECASE,
 )
 

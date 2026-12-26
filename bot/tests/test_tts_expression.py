@@ -43,17 +43,27 @@ class ExpressionParsingTests(unittest.TestCase):
     def test_direct_emotions_and_default_levels(self):
         for emotion in CAESURA_EMOTIONS:
             with self.subTest(emotion=emotion):
-                expected = 0 if emotion == "sad" else 2 if emotion == "surprised" else None
+                expected = 0 if emotion == "sad" else 1 if emotion == "surprised" else None
                 self.assertEqual(parse_expression_tag(emotion), (emotion, expected))
 
     def test_aliases_levels_and_combined_tags(self):
         cases = {
-            "excited": ("happy", 2),
+            "excited": ("happy", 1),
+            "surprised": ("surprised", 1),
             "warm": ("happy", 1),
             "empathetic": ("sad", 0),
+            "frustrated": ("angry", 0),
+            "worried": ("fearful", 0),
+            "curious": ("surprised", 1),
             "calm": (None, 0),
-            "lively": (None, 2),
-            "happy, lively": ("happy", 2),
+            "lively": (None, 1),
+            "energetic": (None, 1),
+            "very_lively": (None, 2),
+            "verylively": (None, 2),
+            "thinking_out_loud": (None, 2),
+            "level=2": (None, 2),
+            "level:2": (None, 2),
+            "happy, lively": ("happy", 1),
             "sad, calm": ("sad", 0),
             "happy, calm": ("happy", 0),
             "excited / level:0": ("happy", 0),
@@ -78,6 +88,11 @@ class ExpressionParsingTests(unittest.TestCase):
         self.assertIn("NO tag at all", EXPRESSIVE_TTS_INSTRUCTION)
         self.assertIn("*laughs*", EXPRESSIVE_TTS_INSTRUCTION)
         self.assertIn("[happy, lively]", EXPRESSIVE_TTS_INSTRUCTION)
+        self.assertIn("literal filler words (um, uh, er)", EXPRESSIVE_TTS_INSTRUCTION)
+        self.assertIn("typed laughter (haha, lol)", EXPRESSIVE_TTS_INSTRUCTION)
+        self.assertIn("inline stage directions", EXPRESSIVE_TTS_INSTRUCTION)
+        self.assertIn("everyday contractions", EXPRESSIVE_TTS_INSTRUCTION)
+        self.assertIn("Caesura treats ! as .", EXPRESSIVE_TTS_INSTRUCTION)
 
 
 class StageDirectionTests(unittest.TestCase):
@@ -97,6 +112,16 @@ class StageDirectionTests(unittest.TestCase):
         self.assertEqual(strip_stage_directions("2 * 3 * 4"), "2 * 3 * 4")
         self.assertEqual(strip_stage_directions("(in 2026)"), "(in 2026)")
         self.assertEqual(strip_stage_directions("(like this)"), "(like this)")
+
+    def test_bracketed_directions_preserve_sentinels_and_prose(self):
+        for word in ("laughs", "sighs", "chuckles", "giggles", "gasps", "clears throat"):
+            with self.subTest(word=word):
+                self.assertEqual(
+                    strip_stage_directions(f"Hello [{word}] there"), "Hello there"
+                )
+        for text in ("[IGNORE]", "[1]", "[random words] hello"):
+            with self.subTest(text=text):
+                self.assertEqual(strip_stage_directions(text), text)
 
 
 class ExpressionStreamingTests(unittest.IsolatedAsyncioTestCase):
@@ -138,7 +163,7 @@ class ExpressionStreamingTests(unittest.IsolatedAsyncioTestCase):
         await self._turn(excited, ["[excited] That worked!"])
         self.assertEqual(spoken_texts(excited), ["That worked!"])
         self.assertEqual(
-            (expressions(excited)[0].emotion, expressions(excited)[0].level), ("happy", 2)
+            (expressions(excited)[0].emotion, expressions(excited)[0].level), ("happy", 1)
         )
 
     async def test_ignore_and_unknown_brackets_pass_through_untouched(self):
@@ -199,7 +224,7 @@ class ExpressionStreamingTests(unittest.IsolatedAsyncioTestCase):
         await self._turn(processor, ["[warm, lively] Hello"])
         self.assertEqual(
             processor.get_stats(),
-            {"tagged_turns": 1, "untagged_turns": 0, "last_emotion": "happy", "last_level": 2},
+            {"tagged_turns": 1, "untagged_turns": 0, "last_emotion": "happy", "last_level": 1},
         )
 
 
