@@ -1,0 +1,54 @@
+# Natural living-room addressing: Euphon turn-taking, USB-camera gaze +
+# DOA attention, and embodied head+base gaze tracking on real hardware.
+# Public-repo clean: every endpoint is null (set via OPENAI_BASE_URL env).
+profile: natural
+transport: reachy_local
+stt:
+  provider: openai_http
+  model: qwen3-asr-1-7b
+  base_url: null
+  sample_rate: 16000
+tts:
+  provider: openai_http
+  model: spero-1
+  voice: spero-f1
+  base_url: null
+  sample_rate: 24000
+llm:
+  provider: openai
+  model: qwen4-35b-a3b
+  base_url: null
+  reasoning_effort: none
+  enable_thinking: false
+turn:
+  detector: euphon
+  euphon_variant: int8
+  euphon_reaction_rate: low
+  vad_confidence: 0.65
+  vad_start_secs: 0.18
+  vad_stop_secs: 0.25
+  vad_min_volume: 0.0
+  spoken_backchannel: true
+  thinking_filler_enabled: true
+attention:
+  mode: natural
+  use_daemon_gaze: false
+  use_usb_camera_gaze: true
+  use_doa: true
+  engagement_window_secs: 20.0
+robot:
+  mode: robot
+  audio_mode: reachy
+  media_backend: pipewire
+  echo_duck_gain: 1.0
+  echo_tail_ms: 500.0
+  enable_gaze_tracking: true
+debug:
+  enable_whisker: false
+tools:
+  enabled: true
+  backend_provider: openai
+  backend_model: mistral-5-nano-95b-a7b
+  backend_base_url: null
+  backend_reasoning_effort: medium
+  enable_web_search: true

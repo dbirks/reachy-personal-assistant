@@ -22,11 +22,12 @@ ALL_PROFILE_NAMES = [
     "duplexturn",
     "robot",
     "conference",
+    "natural",
 ]
 
 
 class TestListProfiles(unittest.TestCase):
-    def test_list_profiles_finds_all_seven(self):
+    def test_list_profiles_finds_all_eight(self):
         names = cfg.list_profiles()
         self.assertEqual(sorted(names), sorted(ALL_PROFILE_NAMES))
 
@@ -143,6 +144,33 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(cf.robot.media_backend, "local")
         self.assertEqual(cf.transport, "reachy_local")
 
+    def test_natural_profile_fields(self):
+        nat = cfg.load_config(profile="natural", environ={})
+        self.assertEqual(nat.profile, "natural")
+        self.assertEqual(nat.transport, "reachy_local")
+        self.assertEqual(nat.stt.provider, "openai_http")
+        self.assertEqual(nat.stt.model, "qwen3-asr-1-7b")
+        self.assertEqual(nat.tts.model, "spero-1")
+        self.assertEqual(nat.llm.model, "qwen4-35b-a3b")
+        self.assertEqual(nat.turn.detector, "euphon")
+        self.assertTrue(nat.turn.spoken_backchannel)
+        self.assertTrue(nat.turn.thinking_filler_enabled)
+        self.assertEqual(nat.attention.mode, "natural")
+        self.assertFalse(nat.attention.use_daemon_gaze)
+        self.assertTrue(nat.attention.use_usb_camera_gaze)
+        self.assertTrue(nat.attention.use_doa)
+        self.assertEqual(nat.attention.engagement_window_secs, 20.0)
+        self.assertEqual(nat.robot.mode, "robot")
+        self.assertEqual(nat.robot.audio_mode, "reachy")
+        self.assertEqual(nat.robot.media_backend, "pipewire")
+        self.assertEqual(nat.robot.echo_duck_gain, 1.0)
+        self.assertEqual(nat.robot.echo_tail_ms, 500.0)
+        self.assertTrue(nat.robot.enable_gaze_tracking)
+        self.assertFalse(nat.debug.enable_whisker)
+        self.assertTrue(nat.tools.enabled)
+        self.assertEqual(nat.tools.backend_model, "mistral-5-nano-95b-a7b")
+        self.assertTrue(nat.tools.enable_web_search)
+
     def test_no_profile_hardcodes_base_url(self):
         for name in ALL_PROFILE_NAMES:
             loaded = cfg.load_config(profile=name, environ={})
@@ -235,6 +263,45 @@ class TestEnvOverrides(unittest.TestCase):
             cfg.load_config(
                 profile="mock", environ={"BOT_SPOKEN_BACKCHANNEL": "maybe"}
             )
+
+    def test_gaze_camera_env_overrides(self):
+        loaded = cfg.load_config(profile="mock", environ={})
+        self.assertFalse(loaded.attention.use_usb_camera_gaze)
+        self.assertFalse(loaded.robot.enable_gaze_tracking)
+
+        loaded = cfg.load_config(
+            profile="mock",
+            environ={"BOT_CAMERA_GAZE": "1", "BOT_GAZE_TRACKING": "1"},
+        )
+        self.assertTrue(loaded.attention.use_usb_camera_gaze)
+        self.assertTrue(loaded.robot.enable_gaze_tracking)
+
+        # REACHY_GAZE_TRACKING works with either prefix and can turn it off.
+        loaded = cfg.load_config(
+            profile="mock", environ={"REACHY_GAZE_TRACKING": "true"}
+        )
+        self.assertTrue(loaded.robot.enable_gaze_tracking)
+        loaded = cfg.load_config(
+            profile="mock",
+            environ={"BOT_GAZE_TRACKING": "1", "REACHY_GAZE_TRACKING": "0"},
+        )
+        self.assertFalse(loaded.robot.enable_gaze_tracking)
+        with self.assertRaises(ValueError):
+            cfg.load_config(
+                profile="mock", environ={"BOT_CAMERA_GAZE": "maybe"}
+            )
+        with self.assertRaises(ValueError):
+            cfg.load_config(
+                profile="mock", environ={"REACHY_GAZE_TRACKING": "maybe"}
+            )
+
+    def test_natural_profile_defaults_respect_env(self):
+        loaded = cfg.load_config(
+            profile="natural",
+            environ={"BOT_CAMERA_GAZE": "0", "REACHY_GAZE_TRACKING": "false"},
+        )
+        self.assertFalse(loaded.attention.use_usb_camera_gaze)
+        self.assertFalse(loaded.robot.enable_gaze_tracking)
 
     def test_mute_while_speaking_env_override(self):
         loaded = cfg.load_config(profile="mock", environ={})

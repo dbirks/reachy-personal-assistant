@@ -140,7 +140,7 @@ class TurnConfig(_BaseConfig):
 class AttentionConfig(_BaseConfig):
     """Audience gating: who/what the assistant should be paying attention to."""
 
-    mode: Literal["open", "wake_or_gaze", "wake_only", "conference"] = "open"
+    mode: Literal["open", "wake_or_gaze", "wake_only", "conference", "natural"] = "open"
     wake_names: list[str] = Field(
         default_factory=lambda: [
             "reachy",
@@ -161,6 +161,8 @@ class AttentionConfig(_BaseConfig):
     use_daemon_gaze: bool = True
     #: Use the Reachy microphone array's direction-of-arrival signal.
     use_doa: bool = False
+    #: Use the USB camera gaze stream for natural living-room attention.
+    use_usb_camera_gaze: bool = False
 
 
 class AudioFilterConfig(_BaseConfig):
@@ -179,6 +181,8 @@ class RobotConfig(_BaseConfig):
     audio_mode: Literal["browser", "reachy"] = "browser"
     media_backend: str = "no_media"
     camera_enabled: bool = False
+    #: Embodied head+base gaze tracking and thinking glances.
+    enable_gaze_tracking: bool = False
     # PipeWireReachyMedia echo-duck knobs. 0.0 mutes the mic while Reachy
     # speaks (safe half-duplex fallback); 1.0 keeps the mic fully open and
     # relies on the XMOS XVF3800 hardware AEC for full-duplex barge-in.
@@ -318,6 +322,9 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
     cfg.attention.use_doa = _bool_override(
         environ, "BOT_ATTENTION_USE_DOA", cfg.attention.use_doa
     )
+    cfg.attention.use_usb_camera_gaze = _bool_override(
+        environ, "BOT_CAMERA_GAZE", cfg.attention.use_usb_camera_gaze
+    )
     if (v := _env_value(environ, "BOT_AUDIO_FILTER")) is not None:
         cfg.audio_filter.provider = v  # type: ignore[assignment]
     if (v := _env_value(environ, "BOT_ENGAGEMENT_WINDOW_SECS")) is not None:
@@ -337,6 +344,12 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
         cfg.robot.echo_duck_gain = float(v)
     if (v := _env_value(environ, "REACHY_ECHO_TAIL_MS")) is not None:
         cfg.robot.echo_tail_ms = float(v)
+    cfg.robot.enable_gaze_tracking = _bool_override(
+        environ, "BOT_GAZE_TRACKING", cfg.robot.enable_gaze_tracking
+    )
+    cfg.robot.enable_gaze_tracking = _bool_override(
+        environ, "REACHY_GAZE_TRACKING", cfg.robot.enable_gaze_tracking
+    )
 
     if (v := _env_value(environ, "ENABLE_WHISKER")) is not None:
         lowered = v.lower()
