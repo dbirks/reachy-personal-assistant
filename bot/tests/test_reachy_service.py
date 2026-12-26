@@ -393,35 +393,73 @@ class ReachyTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_output_is_float32_and_reaches_media(self):
         media = FakeMedia(output_rate=24000)
         output = ReachyLocalTransport(media).output()
+        self.addAsyncCleanup(output.cleanup)
         output._running = True
-        output._playback_task = asyncio.create_task(output._playback_loop())
         pcm = np.linspace(-32768, 32767, 160, dtype=np.int16).tobytes()
-        await output.write_frame(
-            OutputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1)
-        )
-        for _ in range(100):
-            if media.played:
-                break
-            await asyncio.sleep(0.005)
-        self.assertTrue(media.played)
-        self.assertEqual(media.played[0].dtype, np.float32)
-        self.assertEqual(media.played[0].size, 240)
-        output._playback_task.cancel()
-        await asyncio.gather(output._playback_task, return_exceptions=True)
-
-    async def test_interruption_flushes_bounded_output_queue(self):
-        media = FakeMedia()
-        output = ReachyLocalTransport(media, max_output_queue=2).output()
-        pcm = b"\x00\x00" * 160
-        for _ in range(2):
+        self.assertTrue(
             await output.write_frame(
                 OutputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1)
             )
+        )
+        self.assertEqual(len(media.played), 1)
+        self.assertEqual(media.played[0].dtype, np.float32)
+        self.assertEqual(media.played[0].size, 240)
+
+    async def test_burst_writes_never_drop_chunks_and_preserve_order(self):
+        media = FakeMedia(output_rate=24000)
+        output = ReachyLocalTransport(media, playback_lead_secs=10.0).output()
+        self.addAsyncCleanup(output.cleanup)
+        output._running = True
+        for index in range(200):
+            pcm = np.full(160, index, dtype=np.int16).tobytes()
+            self.assertTrue(
+                await output.write_frame(
+                    OutputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1)
+                )
+            )
+        self.assertEqual(len(media.played), 200)
+        for index, samples in enumerate(media.played):
+            self.assertEqual(samples.size, 240)
+            self.assertTrue(np.all(samples == samples[0]))
+            self.assertEqual(samples[0], np.float32(index / 32768.0))
+
+        paced_media = FakeMedia(output_rate=24000)
+        paced_output = ReachyLocalTransport(paced_media, playback_lead_secs=0.04).output()
+        self.addAsyncCleanup(paced_output.cleanup)
+        paced_output._running = True
+        pcm = np.zeros(320, dtype=np.int16).tobytes()
+        started = asyncio.get_running_loop().time()
+        for _ in range(10):
+            self.assertTrue(
+                await paced_output.write_frame(
+                    OutputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1)
+                )
+            )
+        elapsed = asyncio.get_running_loop().time() - started
+        self.assertEqual(len(paced_media.played), 10)
+        self.assertGreaterEqual(elapsed, 0.12)
+
+    async def test_interruption_wakes_pacing_immediately_and_clears_hardware(self):
+        media = FakeMedia()
+        output = ReachyLocalTransport(media, playback_lead_secs=0.0).output()
+        self.addAsyncCleanup(output.cleanup)
+        output._running = True
         output.push_frame = AsyncMock()
         output._start_interruption = AsyncMock()
         output._handle_frame = AsyncMock()
+        pcm = np.zeros(16000, dtype=np.int16).tobytes()
+        write_task = asyncio.create_task(
+            output.write_frame(
+                OutputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1)
+            )
+        )
+        await asyncio.sleep(0.02)
+        started = asyncio.get_running_loop().time()
         await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-        self.assertEqual(output._playback_queue.qsize(), 0)
+        result = await asyncio.wait_for(write_task, timeout=0.2)
+        elapsed = asyncio.get_running_loop().time() - started
+        self.assertFalse(result)
+        self.assertLess(elapsed, 0.2)
         self.assertGreaterEqual(media.stop_playing_count, 1)
 
 

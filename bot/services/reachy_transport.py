@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -220,17 +221,23 @@ class _ReachyOutputTransport(BaseOutputTransport):
         media: Any,
         params: TransportParams,
         output_sample_rate: int,
-        max_output_queue: int,
+        max_output_queue: int = 64,
+        playback_lead_secs: float = 0.04,
     ):
         super().__init__(params)
         if max_output_queue < 1:
             raise ValueError("max_output_queue must be at least 1")
+        if playback_lead_secs < 0.0:
+            raise ValueError("playback_lead_secs must be non-negative")
         self._media = media
         self._output_sample_rate = output_sample_rate
         self._media_output_rate = _media_rate(media, "get_output_audio_samplerate", output_sample_rate)
-        self._playback_queue: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=max_output_queue)
-        self._output_queue = self._playback_queue
-        self._playback_task: asyncio.Task | None = None
+        self._max_output_queue = max_output_queue
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="reachy-audio-out")
+        self._write_lock = asyncio.Lock()
+        self._playout_cursor: float | None = None
+        self._flush_event = asyncio.Event()
+        self._playback_lead_secs = float(playback_lead_secs)
         self._running = False
         self._generation = 0
 
@@ -242,7 +249,7 @@ class _ReachyOutputTransport(BaseOutputTransport):
         await super().start(frame)
         await asyncio.to_thread(self._media.start_playing)
         self._running = True
-        self._playback_task = self.create_task(self._playback_loop())
+        self._playout_cursor = None
         await self.set_transport_ready(frame)
 
     async def write_frame(self, frame: Frame) -> bool:
@@ -252,38 +259,37 @@ class _ReachyOutputTransport(BaseOutputTransport):
         converted = _resample_float32(
             mono, frame.sample_rate or self._output_sample_rate, self._media_output_rate
         )
-        item = converted.copy()
-        try:
-            self._playback_queue.put_nowait(item)
-        except asyncio.QueueFull:
-            # Keep the queue bounded and favor the newest speech audio.
-            try:
-                self._playback_queue.get_nowait()
-                self._playback_queue.task_done()
-            except asyncio.QueueEmpty:
-                pass
-            self._playback_queue.put_nowait(item)
-        return True
-
-    async def _playback_loop(self):
-        while True:
-            item = await self._playback_queue.get()
+        if not converted.size:
+            return True
+        async with self._write_lock:
             generation = self._generation
-            started = asyncio.get_running_loop().time()
+            flush_event = self._flush_event
+            loop = asyncio.get_running_loop()
+            item = converted.copy()
             try:
-                await asyncio.to_thread(self._media.push_audio_sample, item)
+                await loop.run_in_executor(self._executor, self._media.push_audio_sample, item)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("Reachy audio output failed: %s", exc)
-            finally:
-                self._playback_queue.task_done()
+                return False
             if generation != self._generation:
-                # A push may have raced with flush(); clear that stale buffer too.
                 await self._clear_hardware_playback()
+                return False
+            now = loop.time()
             duration = item.size / max(1, self._media_output_rate)
-            elapsed = asyncio.get_running_loop().time() - started
-            await asyncio.sleep(max(0.0, duration - elapsed))
+            if self._playout_cursor is None or now > self._playout_cursor + self._playback_lead_secs:
+                self._playout_cursor = now
+            self._playout_cursor += duration
+            wait_s = (self._playout_cursor - self._playback_lead_secs) - loop.time()
+            if wait_s > 0.0:
+                try:
+                    await asyncio.wait_for(flush_event.wait(), timeout=wait_s)
+                except TimeoutError:
+                    pass
+            if generation != self._generation:
+                return False
+            return True
 
     async def _clear_hardware_playback(self) -> None:
         """Use Reachy's immediate flush hook, with a stop/start fallback."""
@@ -305,32 +311,22 @@ class _ReachyOutputTransport(BaseOutputTransport):
             logger.warning("Could not clear Reachy playback buffer: %s", exc)
 
     async def flush(self) -> None:
-        """Drop queued audio and clear any hardware-buffered playback."""
+        """Wake paced writers and clear any hardware-buffered playback."""
         self._generation += 1
-        had_queued_audio = not self._playback_queue.empty()
-        while True:
-            try:
-                self._playback_queue.get_nowait()
-                self._playback_queue.task_done()
-            except asyncio.QueueEmpty:
-                break
-        if had_queued_audio or self._running:
-            await self._clear_hardware_playback()
-
-    async def _cancel_playback(self) -> None:
-        self._running = False
-        if self._playback_task is not None:
-            await self.cancel_task(self._playback_task)
-            self._playback_task = None
+        self._playout_cursor = None
+        old_flush_event = self._flush_event
+        old_flush_event.set()
+        self._flush_event = asyncio.Event()
+        await self._clear_hardware_playback()
 
     async def stop(self, frame: EndFrame):
         await super().stop(frame)
+        self._running = False
         await self.flush()
-        await self._cancel_playback()
 
     async def cancel(self, frame: CancelFrame):
+        self._running = False
         await self.flush()
-        await self._cancel_playback()
         await super().cancel(frame)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -339,8 +335,9 @@ class _ReachyOutputTransport(BaseOutputTransport):
         await super().process_frame(frame, direction)
 
     async def cleanup(self):
+        self._running = False
         await self.flush()
-        await self._cancel_playback()
+        self._executor.shutdown(wait=False)
         await super().cleanup()
 
 
@@ -355,6 +352,7 @@ class ReachyLocalTransport(BaseTransport):
         input_sample_rate: int = 16000,
         output_sample_rate: int = 16000,
         max_output_queue: int = 64,
+        playback_lead_secs: float = 0.04,
         watchdog_secs: float = 3.0,
         watchdog_interval_secs: float = 10.0,
     ):
@@ -379,6 +377,7 @@ class ReachyLocalTransport(BaseTransport):
         self._input_sample_rate = input_sample_rate
         self._output_sample_rate = output_sample_rate
         self._max_output_queue = max_output_queue
+        self._playback_lead_secs = float(playback_lead_secs)
         self._watchdog_secs = float(watchdog_secs)
         self._watchdog_interval_secs = float(watchdog_interval_secs)
         self._input: _ReachyInputTransport | None = None
@@ -415,6 +414,7 @@ class ReachyLocalTransport(BaseTransport):
                 self._params,
                 self._output_sample_rate,
                 self._max_output_queue,
+                playback_lead_secs=self._playback_lead_secs,
             )
         return self._output
 
