@@ -128,7 +128,7 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
     def build(
         self, *, config=None, euphon=None, whisker_cls=None, worker_cls=None,
         rtvi_enabled=None, enable_async_tools=False, job_manager=None,
-        turn_bundle=None,
+        turn_bundle=None, use_default_llm=False,
     ):
         config = config or self.config
         patches = [patch.object(factory, "ReachyWobblerProcessor", FakeWobbler)]
@@ -159,7 +159,7 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             config,
             self.transport,
             stt=self.stt,
-            llm=self.llm,
+            llm=None if use_default_llm else self.llm,
             tts=self.tts,
             reachy_service=self.reachy,
             environ={},
@@ -242,6 +242,38 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             mock_built = self.build(enable_async_tools=True)
         mock_register.assert_not_called()
         self.assertIsNone(mock_built.job_manager)
+
+    async def test_default_openai_llm_advertises_background_web_search(self):
+        self.config.llm.provider = "openai"
+        self.config.tools.enabled = True
+        original_prompt = self.config.llm.system_prompt
+        default_llm = MarkerProcessor("default-llm")
+        default_llm.register_function = Mock()
+        captured = {}
+
+        def capture_build(config, *, api_key, base_url):
+            captured["config"] = config
+            default_llm._settings = SimpleNamespace(
+                system_instruction=config.system_prompt
+            )
+            return default_llm
+
+        manager = SimpleNamespace(set_on_job_finished=Mock())
+        with patch.object(factory, "build_llm", side_effect=capture_build):
+            built = self.build(use_default_llm=True, job_manager=manager)
+
+        self.assertIsNot(captured["config"], self.config.llm)
+        self.assertEqual(self.config.llm.system_prompt, original_prompt)
+        instruction = default_llm._settings.system_instruction
+        self.assertEqual(instruction, captured["config"].system_prompt)
+        self.assertIn("delegate_background_task", instruction)
+        self.assertIn("live web search", instruction)
+        delegate = next(
+            tool
+            for tool in built.context.tools.standard_tools
+            if tool.name == "delegate_background_task"
+        )
+        self.assertIn("web search", delegate.description)
 
     async def test_tools_config_auto_wires_schema_injector_and_cleanup(self):
         self.config.llm.provider = "openai"

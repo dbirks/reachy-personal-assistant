@@ -8,6 +8,7 @@ or a Reachy daemon.
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib
 import inspect
 import os
@@ -54,6 +55,7 @@ BackgroundJobManager = None
 make_openai_backend_runner = None
 make_mock_slow_runner = None
 build_async_tools_schema = None
+ASYNC_WEB_TOOLS_INSTRUCTION = None
 register_async_tools = None
 NaturalPauseResultInjector = None
 AttentionGateProcessor = None
@@ -111,6 +113,17 @@ def _project_modules(module: str) -> tuple[str, ...]:
 def _settings(cls: Any, **values: Any) -> Any:
     settings_type = getattr(cls, "Settings", None)
     return settings_type(**values) if settings_type is not None else values
+
+
+def _shallow_copy_config(config: Any, **updates: Any) -> Any:
+    """Copy caller-owned configuration without mutating the original."""
+    model_copy = getattr(config, "model_copy", None)
+    if callable(model_copy):
+        return model_copy(update=updates)
+    copied = copy.copy(config)
+    for key, value in updates.items():
+        setattr(copied, key, value)
+    return copied
 
 
 def _supported_kwargs(func: Any, values: dict[str, Any]) -> dict[str, Any]:
@@ -490,9 +503,33 @@ def build_pipeline(
             api_key=resolve_key(config.tts.api_key_env, env),
             base_url=resolve_url(config.tts.base_url, env),
         )
+    tools_cfg = getattr(config, "tools", None)
+    tools_enabled = bool(getattr(tools_cfg, "enabled", False))
+    async_tools_requested = (
+        config.llm.provider == "openai"
+        and (enable_async_tools or job_manager is not None or tools_enabled)
+    )
     if llm is None:
+        llm_config = config.llm
+        if async_tools_requested and (
+            bool(getattr(tools_cfg, "enable_web_search", True))
+            or enable_async_tools
+            or job_manager is not None
+        ):
+            instruction = _load(
+                "ASYNC_WEB_TOOLS_INSTRUCTION",
+                "tools.async_tools",
+                "bot.tools.async_tools",
+            )
+            system_prompt = getattr(config.llm, "system_prompt", "") or ""
+            prompt = system_prompt
+            if instruction not in system_prompt:
+                prompt = f"{system_prompt}\n\n{instruction}"
+            llm_config = _shallow_copy_config(
+                config.llm, system_prompt=prompt
+            )
         llm = build_llm(
-            config.llm,
+            llm_config,
             api_key=resolve_key(config.llm.api_key_env, env),
             base_url=resolve_url(config.llm.base_url, env),
         )
@@ -516,14 +553,8 @@ def build_pipeline(
             else []
         )
 
-    tools_cfg = getattr(config, "tools", None)
-    tools_enabled = bool(getattr(tools_cfg, "enabled", False))
     supports_register = callable(getattr(llm, "register_function", None))
-    async_tools_active = (
-        config.llm.provider == "openai"
-        and (enable_async_tools or job_manager is not None or tools_enabled)
-        and supports_register
-    )
+    async_tools_active = async_tools_requested and supports_register
     tools_schema = None
     if async_tools_active:
         include_vision = bool(

@@ -25,17 +25,40 @@ from pipecat.services.llm_service import FunctionCallParams
 from .job_manager import BackgroundJob, BackgroundJobManager
 
 
+ASYNC_WEB_TOOLS_INSTRUCTION = (
+    "You have live web search and background research available through the "
+    "delegate_background_task tool. Whenever the user asks you to look "
+    "something up, asks about recent or current events, people, books, "
+    "talks, releases, or anything you are unsure about, call "
+    "delegate_background_task immediately and briefly tell the user you are "
+    "looking it up in the background. Never claim you lack a search tool or "
+    "real-time internet access while delegate_background_task is available."
+)
+
+
 def build_async_tools_schema(include_vision: bool = False) -> ToolsSchema:
     """Describe background-job tools and, optionally, on-demand vision."""
     functions = [
         FunctionSchema(
             name="delegate_background_task",
-            description="Start a slow research or agent task in the background; keep chatting.",
+            description=(
+                "Run a background web search, lookup, or deep reasoning task "
+                "with live internet access. Use this whenever the user asks "
+                "about recent news, current events, people, books, talks, or "
+                "facts you are unsure of, instead of saying you cannot search "
+                "the web. Returns immediately so you can keep chatting."
+            ),
             properties={
-                "query": {"type": "string", "description": "The request to delegate."},
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Specific question or topic to look up on the web or "
+                        "research in the background."
+                    ),
+                },
                 "kind": {
                     "type": "string",
-                    "description": "Kind of work, such as research or agent.",
+                    "description": "Kind of work: web_search, research, or reasoning.",
                     "default": "research",
                 },
             },
