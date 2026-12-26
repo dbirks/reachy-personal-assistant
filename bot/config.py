@@ -75,15 +75,30 @@ class STTConfig(_BaseConfig):
 
 
 class TTSConfig(_BaseConfig):
-    """Text-to-speech backend settings."""
+    """Text-to-speech backend settings.
+
+    Defaults target Caesura 0.6B (v1.3) served behind an OpenAI-compatible
+    ``/audio/speech`` endpoint: English female voice ``emma``, streaming on,
+    and the expressive-knob defaults (lively delivery, expressive tags) the
+    local model ships with. Endpoint and key always come from the environment.
+    """
 
     provider: Literal["mock", "openai_http", "kokoro"] = "mock"
-    model: str = "spero-1"
-    voice: str | None = "spero-f1"
+    model: str = "caesura-0-6b"
+    voice: str | None = "emma"
     base_url: str | None = None
     api_key_env: str = "OPENAI_API_KEY"
     sample_rate: int = 24000
     speed: float = 1.0
+    #: Caesura expressive knobs (ignored by backends that don't support them).
+    stream: bool = True
+    lang: str | None = "en"
+    #: 0 = calm, 1 = lively, 2 = very lively (or None to omit).
+    level: int | None = Field(default=1, ge=0, le=2)
+    emotion: Literal["happy", "sad", "angry", "surprised", "fearful"] | None = None
+    strength: float | None = None
+    text_strength: float | None = None
+    expressive_tags: bool = True
 
 
 class LLMConfig(_BaseConfig):
@@ -279,6 +294,23 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
         cfg.tts.model = v
     if (v := _env_value(environ, "BOT_TTS_VOICE")) is not None:
         cfg.tts.voice = v
+    cfg.tts.stream = _bool_override(
+        environ, "BOT_TTS_STREAM", cfg.tts.stream
+    )
+    if (v := _env_value(environ, "BOT_TTS_LANG")) is not None:
+        # "auto"/"none" mean "let the backend decide", i.e. omit the field.
+        cfg.tts.lang = None if v.lower() in {"auto", "none"} else v
+    if (v := _env_value(environ, "BOT_TTS_LEVEL")) is not None:
+        cfg.tts.level = None if v.lower() in {"auto", "none"} else int(v)
+    if (v := _env_value(environ, "BOT_TTS_EMOTION")) is not None:
+        cfg.tts.emotion = None if v.lower() in {"none", "auto"} else v
+    if (v := _env_value(environ, "BOT_TTS_STRENGTH")) is not None:
+        cfg.tts.strength = float(v)
+    if (v := _env_value(environ, "BOT_TTS_TEXT_STRENGTH")) is not None:
+        cfg.tts.text_strength = float(v)
+    cfg.tts.expressive_tags = _bool_override(
+        environ, "BOT_TTS_EXPRESSIVE_TAGS", cfg.tts.expressive_tags
+    )
     if (v := _env_value(environ, "BOT_LLM_PROVIDER")) is not None:
         cfg.llm.provider = v  # type: ignore[assignment]
     if (v := _env_value(environ, "BOT_LLM_MODEL")) is not None:

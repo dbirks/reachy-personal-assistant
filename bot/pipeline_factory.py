@@ -40,6 +40,8 @@ OpenAIHttpSTTService = None
 OpenAIHttpTTSService = None
 create_chat_llm = None
 SpokenTextSanitizerProcessor = None
+TTSExpressionProcessor = None
+EXPRESSIVE_TTS_INSTRUCTION = None
 ReachyService = None
 ReachyWobblerProcessor = None
 ReachyLocalTransport = None
@@ -100,6 +102,7 @@ class BuiltPipeline:
     gaze_provider: Any | None = None
     doa_provider: Any | None = None
     sleep_gate: Any | None = None
+    tts_expression: Any | None = None
 
 
 def _load(name: str, *module_names: str) -> Any:
@@ -186,12 +189,23 @@ def build_tts(config: Any, *, api_key: str, base_url: str) -> Any:
     if provider == "openai_http":
         cls = _load("OpenAIHttpTTSService", *_project_modules("openai_http_tts"))
         return cls(
-            base_url=base_url,
-            api_key=api_key,
-            model=config.model,
-            voice=config.voice,
-            sample_rate=config.sample_rate,
-            speed=config.speed,
+            **_supported_kwargs(
+                cls,
+                {
+                    "base_url": base_url,
+                    "api_key": api_key,
+                    "model": config.model,
+                    "voice": config.voice,
+                    "sample_rate": config.sample_rate,
+                    "speed": config.speed,
+                    "stream": bool(getattr(config, "stream", False)),
+                    "lang": getattr(config, "lang", None),
+                    "level": getattr(config, "level", None),
+                    "emotion": getattr(config, "emotion", None),
+                    "strength": getattr(config, "strength", None),
+                    "text_strength": getattr(config, "text_strength", None),
+                },
+            )
         )
     if provider == "kokoro":
         cls = _load("KokoroTTSService", "pipecat.services.kokoro.tts")
@@ -381,15 +395,24 @@ async def _warm_spoken_backchannel(built: BuiltPipeline) -> None:
                 env = os.environ
             resolve_key = _config_resolver("resolve_api_key")
             resolve_url = _config_resolver("resolve_base_url")
-            await bank.warm_from_http_tts(
-                backchannel_phrases + thinking_phrases,
-                base_url=resolve_url(getattr(tts, "base_url", None), env),
-                api_key=resolve_key(
+            warm_kwargs = {
+                "base_url": resolve_url(getattr(tts, "base_url", None), env),
+                "api_key": resolve_key(
                     getattr(tts, "api_key_env", "OPENAI_API_KEY"), env
                 ),
-                model=getattr(tts, "model", "phonon-31m"),
-                voice=getattr(tts, "voice", None) or "default",
-                sample_rate=getattr(tts, "sample_rate", 24000),
+                "model": getattr(tts, "model", "phonon-31m"),
+                "voice": getattr(tts, "voice", None) or "default",
+                "sample_rate": getattr(tts, "sample_rate", 24000),
+                "lang": getattr(tts, "lang", None),
+                "level": (
+                    0
+                    if "caesura" in str(getattr(tts, "model", "")).lower()
+                    else None
+                ),
+            }
+            await bank.warm_from_http_tts(
+                backchannel_phrases + thinking_phrases,
+                **_supported_kwargs(bank.warm_from_http_tts, warm_kwargs),
             )
         else:
             # Mock and non-HTTP local backends use deterministic offline clips.
@@ -527,6 +550,11 @@ def build_pipeline(
 ) -> BuiltPipeline:
     """Construct a Pipecat 1.19 worker pipeline from a bot configuration."""
     env = os.environ if environ is None else environ
+    expressive_tts_active = (
+        config.llm.provider != "mock"
+        and getattr(config.tts, "provider", "mock") == "openai_http"
+        and bool(getattr(config.tts, "expressive_tags", False))
+    )
     audio_in_filter = build_audio_in_filter(config)
     input_processor = transport.input()
     _attach_audio_in_filter(transport, input_processor, audio_in_filter)
@@ -579,6 +607,13 @@ def build_pipeline(
                     "SEMANTIC_IGNORE_INSTRUCTION",
                     "attention.semantic_ignore",
                     "bot.attention.semantic_ignore",
+                )
+            )
+        if expressive_tts_active:
+            instructions.append(
+                _load(
+                    "EXPRESSIVE_TTS_INSTRUCTION",
+                    *_project_modules("tts_expression"),
                 )
             )
         if instructions:
@@ -833,6 +868,12 @@ def build_pipeline(
             "SpokenTextSanitizerProcessor", *_project_modules("chat_llm")
         )
         processors.append(sanitizer_cls())
+    tts_expression = None
+    if expressive_tts_active:
+        tts_expression = _load(
+            "TTSExpressionProcessor", *_project_modules("tts_expression")
+        )()
+        processors.append(tts_expression)
     processors.append(tts)
     spoken_backchannel = _make_spoken_backchannel(config)
     if spoken_backchannel is not None:
@@ -913,6 +954,7 @@ def build_pipeline(
         gaze_provider=gaze_provider,
         doa_provider=doa_provider,
         sleep_gate=sleep_gate,
+        tts_expression=tts_expression,
     )
     # Keep convenient handles for entrypoints without expanding the public
     # dataclass contract.

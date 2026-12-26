@@ -82,8 +82,8 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(lf.stt.provider, "openai_http")
         self.assertEqual(lf.stt.model, "nemotron-3-5-asr-0-6b")
         self.assertEqual(lf.tts.provider, "openai_http")
-        self.assertEqual(lf.tts.model, "spero-1")
-        self.assertEqual(lf.tts.voice, "spero-f1")
+        self.assertEqual(lf.tts.model, "caesura-0-6b")
+        self.assertEqual(lf.tts.voice, "emma")
         self.assertEqual(lf.llm.provider, "openai")
         self.assertEqual(lf.llm.model, "qwen4-35b-a3b")
         self.assertEqual(lf.llm.reasoning_effort, "none")
@@ -150,7 +150,7 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(nat.transport, "reachy_local")
         self.assertEqual(nat.stt.provider, "openai_http")
         self.assertEqual(nat.stt.model, "qwen3-asr-1-7b")
-        self.assertEqual(nat.tts.model, "spero-1")
+        self.assertEqual(nat.tts.model, "caesura-0-6b")
         self.assertEqual(nat.llm.model, "qwen4-35b-a3b")
         self.assertEqual(nat.turn.detector, "euphon")
         self.assertTrue(nat.turn.spoken_backchannel)
@@ -388,7 +388,7 @@ class TestEnvOverrides(unittest.TestCase):
         }
         loaded = cfg.load_config(profile="mock", environ=env)
         self.assertEqual(loaded.stt.model, "nemotron-3-5-asr-0-6b")
-        self.assertEqual(loaded.tts.voice, "spero-f1")
+        self.assertEqual(loaded.tts.voice, "emma")
         self.assertEqual(loaded.robot.port, 8000)
         self.assertIsNone(loaded.stt.base_url)
 
@@ -539,6 +539,135 @@ class TestNewDefaults(unittest.TestCase):
         self.assertTrue(tools.enable_web_search)
         self.assertEqual(tools.timeout_s, 45.0)
         self.assertEqual(cfg.BotConfig().tools, tools)
+
+
+class TestTTSConfigCaesuraDefaults(unittest.TestCase):
+    """Caesura 0.6B (v1.3) is the default TTS backend across profiles."""
+
+    def test_tts_config_defaults(self):
+        tts = cfg.TTSConfig()
+        self.assertEqual(tts.model, "caesura-0-6b")
+        self.assertEqual(tts.voice, "emma")
+        self.assertEqual(tts.sample_rate, 24000)
+        self.assertEqual(tts.speed, 1.0)
+        self.assertTrue(tts.stream)
+        self.assertEqual(tts.lang, "en")
+        self.assertEqual(tts.level, 1)
+        self.assertIsNone(tts.emotion)
+        self.assertIsNone(tts.strength)
+        self.assertIsNone(tts.text_strength)
+        self.assertTrue(tts.expressive_tags)
+        self.assertEqual(cfg.BotConfig().tts, tts)
+
+    def test_live_profiles_all_use_caesura(self):
+        live = [
+            "natural",
+            "robot",
+            "conference",
+            "local_fast",
+            "euphon",
+            "smart_turn",
+            "duplexturn",
+        ]
+        for name in live:
+            with self.subTest(profile=name):
+                tts = cfg.load_config(profile=name, environ={}).tts
+                self.assertEqual(tts.model, "caesura-0-6b", name)
+                self.assertEqual(tts.voice, "emma", name)
+                self.assertTrue(tts.stream, name)
+                self.assertEqual(tts.lang, "en", name)
+                self.assertEqual(tts.level, 1, name)
+                self.assertTrue(tts.expressive_tags, name)
+                self.assertIsNone(tts.base_url, name)
+
+    def test_mock_profile_stays_on_mock_tts(self):
+        tts = cfg.load_config(profile="mock", environ={}).tts
+        self.assertEqual(tts.provider, "mock")
+        self.assertEqual(tts.model, "phonon-31m")
+
+    def test_level_bounds_are_validated(self):
+        for good in (0, 1, 2):
+            self.assertEqual(cfg.TTSConfig(level=good).level, good)
+        self.assertIsNone(cfg.TTSConfig(level=None).level)
+        with self.assertRaises(ValidationError):
+            cfg.TTSConfig(level=3)  # type: ignore[call-arg]
+        with self.assertRaises(ValidationError):
+            cfg.TTSConfig(level=-1)  # type: ignore[call-arg]
+
+    def test_invalid_emotion_rejected(self):
+        with self.assertRaises(ValidationError):
+            cfg.TTSConfig(emotion="ecstatic")  # type: ignore[call-arg]
+        for good in ("happy", "sad", "angry", "surprised", "fearful"):
+            self.assertEqual(cfg.TTSConfig(emotion=good).emotion, good)
+
+    def test_caesura_env_overrides(self):
+        env = {
+            "BOT_TTS_STREAM": "false",
+            "BOT_TTS_LANG": "de",
+            "BOT_TTS_LEVEL": "2",
+            "BOT_TTS_EMOTION": "happy",
+            "BOT_TTS_STRENGTH": "0.8",
+            "BOT_TTS_TEXT_STRENGTH": "1.2",
+            "BOT_TTS_EXPRESSIVE_TAGS": "0",
+        }
+        loaded = cfg.load_config(profile="natural", environ=env)
+        self.assertFalse(loaded.tts.stream)
+        self.assertEqual(loaded.tts.lang, "de")
+        self.assertEqual(loaded.tts.level, 2)
+        self.assertEqual(loaded.tts.emotion, "happy")
+        self.assertEqual(loaded.tts.strength, 0.8)
+        self.assertEqual(loaded.tts.text_strength, 1.2)
+        self.assertFalse(loaded.tts.expressive_tags)
+
+    def test_caesura_env_auto_none_sentinels(self):
+        loaded = cfg.load_config(
+            profile="natural",
+            environ={
+                "BOT_TTS_LANG": "auto",
+                "BOT_TTS_EMOTION": "none",
+                "BOT_TTS_LEVEL": "none",
+            },
+        )
+        self.assertIsNone(loaded.tts.lang)
+        self.assertIsNone(loaded.tts.emotion)
+        self.assertIsNone(loaded.tts.level)
+
+    def test_caesura_env_invalid_values_raise(self):
+        with self.assertRaises(ValidationError):
+            cfg.load_config(
+                profile="mock", environ={"BOT_TTS_EMOTION": "ecstatic"}
+            )
+        with self.assertRaises(ValidationError):
+            cfg.load_config(profile="mock", environ={"BOT_TTS_LEVEL": "9"})
+        with self.assertRaises(ValueError):
+            cfg.load_config(profile="mock", environ={"BOT_TTS_STREAM": "maybe"})
+        with self.assertRaises(ValueError):
+            cfg.load_config(
+                profile="mock", environ={"BOT_TTS_EXPRESSIVE_TAGS": "maybe"}
+            )
+        with self.assertRaises(ValueError):
+            cfg.load_config(profile="mock", environ={"BOT_TTS_STRENGTH": "loud"})
+
+    def test_caesura_env_empty_values_ignored(self):
+        loaded = cfg.load_config(
+            profile="natural",
+            environ={
+                "BOT_TTS_STREAM": "",
+                "BOT_TTS_LANG": "   ",
+                "BOT_TTS_LEVEL": "",
+                "BOT_TTS_EMOTION": "",
+                "BOT_TTS_STRENGTH": "",
+                "BOT_TTS_TEXT_STRENGTH": "  ",
+                "BOT_TTS_EXPRESSIVE_TAGS": "",
+            },
+        )
+        self.assertTrue(loaded.tts.stream)
+        self.assertEqual(loaded.tts.lang, "en")
+        self.assertEqual(loaded.tts.level, 1)
+        self.assertIsNone(loaded.tts.emotion)
+        self.assertIsNone(loaded.tts.strength)
+        self.assertIsNone(loaded.tts.text_strength)
+        self.assertTrue(loaded.tts.expressive_tags)
 
 
 class TestResolveApiKey(unittest.TestCase):

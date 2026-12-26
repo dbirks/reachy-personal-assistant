@@ -12,10 +12,13 @@ import httpx
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
+    InterruptionFrame,
+    LLMFullResponseStartFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
 )
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 
@@ -34,6 +37,12 @@ class OpenAIHttpTTSService(TTSService):
         voice: str | None = None,
         sample_rate: int = 24000,
         speed: float = 1.0,
+        stream: bool = False,
+        lang: str | None = None,
+        level: int | None = None,
+        emotion: str | None = None,
+        strength: float | None = None,
+        text_strength: float | None = None,
         chunk_size: int = 4096,
         timeout_s: float = 30.0,
         http_client: httpx.AsyncClient | None = None,
@@ -44,6 +53,15 @@ class OpenAIHttpTTSService(TTSService):
         self._model = model
         self._voice = voice
         self._speed = speed
+        self._stream = stream
+        self._lang = lang
+        self._level = level
+        self._emotion = emotion
+        self._strength = strength
+        self._text_strength = text_strength
+        self._turn_emotion: str | None = None
+        self._turn_level: int | None = None
+        self._turn_strength: float | None = None
         self._chunk_size = chunk_size
         self._timeout_s = timeout_s
         self._owns_http_client = http_client is None
@@ -56,6 +74,22 @@ class OpenAIHttpTTSService(TTSService):
             )
         super().__init__(sample_rate=sample_rate, **kwargs)
         self._sample_rate = sample_rate
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        if isinstance(frame, (LLMFullResponseStartFrame, InterruptionFrame)):
+            self._turn_emotion = None
+            self._turn_level = None
+            self._turn_strength = None
+
+        if type(frame).__name__ == "TTSExpressionFrame":
+            self._turn_emotion = getattr(frame, "emotion", None)
+            self._turn_level = getattr(frame, "level", None)
+            self._turn_strength = getattr(frame, "strength", None)
+
+        # Let TTSService handle control frames and forward custom DataFrames.
+        # In particular, do not clear turn expression on LLMFullResponseEndFrame:
+        # the base service flushes its final sentence while processing it.
+        await super().process_frame(frame, direction)
 
     def _redact(self, value: str) -> str:
         if self._api_key:
@@ -97,6 +131,23 @@ class OpenAIHttpTTSService(TTSService):
             payload["voice"] = self._voice
         if self._speed != 1.0:
             payload["speed"] = self._speed
+        if self._stream:
+            payload["stream"] = True
+        if self._lang:
+            payload["lang"] = self._lang
+        effective_level = self._turn_level if self._turn_level is not None else self._level
+        if effective_level is not None:
+            payload["level"] = effective_level
+        effective_emotion = self._turn_emotion if self._turn_emotion is not None else self._emotion
+        if effective_emotion:
+            payload["emotion"] = effective_emotion
+        effective_strength = (
+            self._turn_strength if self._turn_strength is not None else self._strength
+        )
+        if effective_strength is not None:
+            payload["strength"] = effective_strength
+        if self._text_strength is not None:
+            payload["text_strength"] = self._text_strength
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
         carry = b""
         yield TTSStartedFrame(context_id=context_id)

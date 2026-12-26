@@ -128,14 +128,25 @@ class BackchannelClipBank:
         model: str = "phonon-31m",
         voice: str = "Harper",
         sample_rate: int = 24000,
+        lang: str | None = None,
+        level: int | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> int:
         """Synthesize each short phrase once into memory via an OpenAI-compatible
         ``/audio/speech`` endpoint. Never logs ``api_key``; degrades safely on
-        HTTP errors and returns the number of clips warmed."""
+        HTTP errors and returns the number of clips warmed.
+
+        ``lang`` and ``level`` are optional Caesura expressive knobs passed
+        through when set (``level=0`` is a valid value and is sent); they are
+        omitted from the payload otherwise, keeping calls fully backwards
+        compatible with backends that ignore them."""
         url = base_url.rstrip("/") + "/audio/speech"
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         payload = {"model": model, "voice": voice, "response_format": "pcm"}
+        if lang:
+            payload["lang"] = lang
+        if level is not None:
+            payload["level"] = level
         client = http_client if http_client is not None else httpx.AsyncClient()
         warmed = 0
         try:

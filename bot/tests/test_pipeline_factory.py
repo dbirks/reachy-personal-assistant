@@ -180,6 +180,60 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         # Pipeline adds its own source and sink around the application processors.
         return list(built.pipeline.processors)[1:-1]
 
+    async def test_build_tts_forwards_caesura_expression_options(self):
+        config = self.config.tts.model_copy(deep=True)
+        config.provider = "openai_http"
+        config.stream = True
+        config.lang = "en"
+        config.level = 2
+        config.emotion = "happy"
+        config.strength = 0.75
+        config.text_strength = 0.5
+        service_cls = Mock()
+        with patch.object(factory, "OpenAIHttpTTSService", service_cls):
+            factory.build_tts(
+                config,
+                api_key="test-key",
+                base_url="http://localhost:8000/v1",
+            )
+        kwargs = service_cls.call_args.kwargs
+        self.assertEqual(
+            {key: kwargs[key] for key in (
+                "stream", "lang", "level", "emotion", "strength", "text_strength"
+            )},
+            {
+                "stream": True,
+                "lang": "en",
+                "level": 2,
+                "emotion": "happy",
+                "strength": 0.75,
+                "text_strength": 0.5,
+            },
+        )
+
+    async def test_build_tts_supports_legacy_test_double_signature(self):
+        class LegacyTTS:
+            def __init__(
+                self, *, base_url, api_key, model, voice, sample_rate, speed
+            ):
+                self.base_url = base_url
+                self.api_key = api_key
+                self.model = model
+                self.voice = voice
+                self.sample_rate = sample_rate
+                self.speed = speed
+
+        config = self.config.tts.model_copy(deep=True)
+        config.provider = "openai_http"
+        with patch.object(factory, "OpenAIHttpTTSService", LegacyTTS):
+            service = factory.build_tts(
+                config,
+                api_key="test-key",
+                base_url="http://localhost:8000/v1",
+            )
+        self.assertEqual(service.base_url, "http://localhost:8000/v1")
+        self.assertEqual(service.api_key, "test-key")
+
     async def test_mock_processor_order_and_user_vad(self):
         built = self.build()
         self.assertIsInstance(built.telemetry, TurnTelemetryProcessor)
@@ -302,6 +356,82 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             if tool.name == "delegate_background_task"
         )
         self.assertIn("web search", delegate.description)
+
+    async def test_expressive_tts_wires_instruction_and_processor_order(self):
+        self.config.llm.provider = "openai"
+        self.config.llm.system_prompt = "base prompt"
+        self.config.tts.provider = "openai_http"
+        self.config.tts.expressive_tags = True
+        default_llm = MarkerProcessor("default-llm")
+        sanitizer = MarkerProcessor("sanitizer")
+        expression = MarkerProcessor("expression")
+        captured = {}
+
+        def capture_build(config, *, api_key, base_url):
+            captured["config"] = config
+            return default_llm
+
+        with (
+            patch.object(factory, "build_llm", side_effect=capture_build),
+            patch.object(
+                factory, "SpokenTextSanitizerProcessor",
+                Mock(return_value=sanitizer),
+            ),
+            patch.object(
+                factory, "TTSExpressionProcessor",
+                Mock(return_value=expression),
+            ) as expression_cls,
+            patch.object(
+                factory, "EXPRESSIVE_TTS_INSTRUCTION", "expressive instruction"
+            ),
+        ):
+            built = self.build(use_default_llm=True)
+
+        self.assertIs(built.tts_expression, expression)
+        expression_cls.assert_called_once_with()
+        processors = self.processor_sequence(built)
+        self.assertIs(
+            processors[processors.index(default_llm) + 1], sanitizer
+        )
+        self.assertIs(
+            processors[processors.index(sanitizer) + 1], expression
+        )
+        self.assertIs(processors[processors.index(expression) + 1], self.tts)
+        self.assertIn("expressive instruction", captured["config"].system_prompt)
+        self.assertEqual(self.config.llm.system_prompt, "base prompt")
+
+    async def test_expressive_tts_stays_disabled_without_activation(self):
+        for llm_provider, expressive_tags in (("mock", True), ("openai", False)):
+            with self.subTest(llm_provider=llm_provider, expressive_tags=expressive_tags):
+                self.transport = DummyTransport()
+                self.stt = MarkerProcessor("stt")
+                self.tts = MarkerProcessor("tts")
+                self.reachy = FakeReachyService()
+                config = self.config.model_copy(deep=True)
+                config.llm.provider = llm_provider
+                config.tts.provider = "openai_http"
+                config.tts.expressive_tags = expressive_tags
+                captured = {}
+                default_llm = MarkerProcessor("default-llm")
+
+                def capture_build(config, *, api_key, base_url):
+                    captured["config"] = config
+                    return default_llm
+
+                expression_cls = Mock()
+                with (
+                    patch.object(factory, "build_llm", side_effect=capture_build),
+                    patch.object(factory, "TTSExpressionProcessor", expression_cls),
+                    patch.object(
+                        factory, "EXPRESSIVE_TTS_INSTRUCTION", "expressive instruction"
+                    ),
+                ):
+                    built = self.build(config=config, use_default_llm=True)
+                self.assertIsNone(built.tts_expression)
+                expression_cls.assert_not_called()
+                self.assertNotIn(
+                    "expressive instruction", captured["config"].system_prompt
+                )
 
     async def test_natural_mode_wires_room_cues_semantic_ignore_and_pruning(self):
         self.config.attention.mode = "natural"
@@ -569,6 +699,8 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         self.config.tts.provider = "openai_http"
         self.config.tts.base_url = "http://localhost:8000/v1"
         self.config.tts.voice = "test-voice"
+        self.config.tts.model = "caesura-0-6b"
+        self.config.tts.lang = "en"
         self.config.turn.spoken_backchannel = True
         bank = SimpleNamespace(warm_from_http_tts=AsyncMock())
         built = SimpleNamespace(
@@ -582,6 +714,8 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         kwargs = bank.warm_from_http_tts.await_args.kwargs
         self.assertEqual(kwargs["base_url"], "http://localhost:8000/v1")
         self.assertEqual(kwargs["voice"], "test-voice")
+        self.assertEqual(kwargs["lang"], "en")
+        self.assertEqual(kwargs["level"], 0)
         self.assertIn("mm-hm", bank.warm_from_http_tts.await_args.args[0])
 
     async def test_attention_gate_wires_doa_for_robot(self):

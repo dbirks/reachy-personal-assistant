@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import unittest
 from unittest.mock import AsyncMock
@@ -83,6 +84,53 @@ class ClipBankTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(clip.duration_ms, 5 / 24000 * 1000.0)
         self.assertEqual(requests[0].headers["Authorization"], "Bearer super-secret-key")
         self.assertTrue(str(requests[0].url).endswith("/v1/audio/speech"))
+
+    async def test_warm_from_http_tts_passes_lang_and_level(self):
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, content=b"\x00\x01" * 10)
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.AsyncClient(transport=transport)
+        bank = BackchannelClipBank()
+        warmed = await bank.warm_from_http_tts(
+            ["mm-hm"],
+            base_url="http://localhost:8000/v1",
+            api_key="",
+            lang="en",
+            level=0,
+            http_client=client,
+        )
+        await client.aclose()
+        self.assertEqual(warmed, 1)
+        payload = json.loads(requests[0].content)
+        self.assertEqual(payload["lang"], "en")
+        # level=0 is a valid value and must be sent, not dropped as falsy.
+        self.assertEqual(payload["level"], 0)
+
+    async def test_warm_from_http_tts_omits_lang_and_level_by_default(self):
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, content=b"\x00\x01" * 10)
+
+        transport = httpx.MockTransport(handler)
+        client = httpx.AsyncClient(transport=transport)
+        bank = BackchannelClipBank()
+        warmed = await bank.warm_from_http_tts(
+            ["yeah"],
+            base_url="http://localhost:8000/v1",
+            api_key="",
+            http_client=client,
+        )
+        await client.aclose()
+        self.assertEqual(warmed, 1)
+        payload = json.loads(requests[0].content)
+        self.assertNotIn("lang", payload)
+        self.assertNotIn("level", payload)
 
     async def test_warm_degrades_safely_and_never_logs_api_key(self):
         def handler(request: httpx.Request) -> httpx.Response:

@@ -7,11 +7,13 @@ import io
 import json
 import unittest
 import wave
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import httpx
 
 from pipecat.frames.frames import (
+    DataFrame,
     ErrorFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
@@ -31,6 +33,13 @@ from services.openai_http_tts import OpenAIHttpTTSService
 
 async def collect(agen):
     return [frame async for frame in agen if frame is not None]
+
+
+@dataclass
+class TTSExpressionFrame(DataFrame):
+    emotion: str | None = None
+    level: int | None = None
+    strength: float | None = None
 
 
 class ChunkStream(httpx.AsyncByteStream):
@@ -217,6 +226,128 @@ class OpenAIHttpTTSTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings.voice, "test-voice")
         self.assertIsNone(settings.language)
         settings.validate_complete()
+
+    async def test_caesura_payload_fields_are_omitted_by_default(self):
+        payloads = []
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, content=b"\x00\x00")
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(client.aclose)
+        service = OpenAIHttpTTSService(
+            base_url="http://localhost:8000/v1", api_key="", http_client=client
+        )
+        await collect(service.run_tts("hello", "default-payload"))
+        self.assertEqual(
+            payloads[0],
+            {"model": "phonon-31m", "input": "hello", "response_format": "pcm"},
+        )
+
+    async def test_caesura_payload_fields_are_included_when_configured(self):
+        payloads = []
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, content=b"\x00\x00")
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(client.aclose)
+        service = OpenAIHttpTTSService(
+            base_url="http://localhost:8000/v1",
+            api_key="",
+            stream=True,
+            lang="en",
+            level=1,
+            emotion="happy",
+            strength=2.5,
+            text_strength=1.5,
+            http_client=client,
+        )
+        await collect(service.run_tts("hello", "expressive-payload"))
+        self.assertEqual(
+            payloads[0],
+            {
+                "model": "phonon-31m",
+                "input": "hello",
+                "response_format": "pcm",
+                "stream": True,
+                "lang": "en",
+                "level": 1,
+                "emotion": "happy",
+                "strength": 2.5,
+                "text_strength": 1.5,
+            },
+        )
+
+    async def test_expression_frame_overrides_and_turn_boundaries_reset(self):
+        payloads = []
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, content=b"\x00\x00")
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(client.aclose)
+        service = OpenAIHttpTTSService(
+            base_url="http://localhost:8000/v1",
+            api_key="",
+            level=1,
+            emotion="happy",
+            strength=2.5,
+            text_strength=1.5,
+            http_client=client,
+        )
+        self.addAsyncCleanup(service._stop_audio_context_task)
+        forwarded = []
+
+        async def fake_push(frame, direction=FrameDirection.DOWNSTREAM):
+            forwarded.append(frame)
+
+        service.push_frame = fake_push
+        expression = TTSExpressionFrame(emotion="excited", level=4, strength=0.0)
+        await service.process_frame(expression, FrameDirection.DOWNSTREAM)
+        # TTSService queues downstream DataFrames behind audio contexts. Drain
+        # that queue to verify the custom frame is forwarded downstream.
+        await service._audio_context_manager.end_playback()
+        await service._audio_context_task_handler()
+        self.assertIs(forwarded[0], expression)
+
+        await collect(service.run_tts("first", "turn-1"))
+        self.assertEqual(payloads[-1]["emotion"], "excited")
+        self.assertEqual(payloads[-1]["level"], 4)
+        self.assertEqual(payloads[-1]["strength"], 0.0)
+
+        # End-of-response flushing must not clear the current turn's expression.
+        await service.process_frame(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
+        await collect(service.run_tts("final", "turn-1-final"))
+        self.assertEqual(payloads[-1]["emotion"], "excited")
+        self.assertEqual(payloads[-1]["level"], 4)
+
+        await service.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
+        await collect(service.run_tts("second", "turn-2"))
+        self.assertEqual(payloads[-1]["emotion"], "happy")
+        self.assertEqual(payloads[-1]["level"], 1)
+        self.assertEqual(payloads[-1]["strength"], 2.5)
+
+        await service.process_frame(
+            TTSExpressionFrame(emotion="sad", level=5, strength=3.0),
+            FrameDirection.DOWNSTREAM,
+        )
+        # The base interruption handler starts processor tasks; isolate this
+        # unit test from Pipecat's uninitialized pipeline TaskManager.
+        async def no_op_start_interruption():
+            return None
+
+        service._start_interruption = no_op_start_interruption
+        service._create_audio_context_task = lambda: None
+        await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        await service._stop_audio_context_task()
+        await collect(service.run_tts("third", "turn-3"))
+        self.assertEqual(payloads[-1]["emotion"], "happy")
+        self.assertEqual(payloads[-1]["level"], 1)
+        self.assertEqual(payloads[-1]["strength"], 2.5)
 
     async def test_cancellation_closes_stream(self):
         stream = BlockingStream()

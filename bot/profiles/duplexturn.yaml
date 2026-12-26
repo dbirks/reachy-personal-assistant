@@ -8,10 +8,14 @@ stt:
   sample_rate: 16000
 tts:
   provider: openai_http
-  model: spero-1
-  voice: spero-f1
+  model: caesura-0-6b
+  voice: emma
   base_url: null
   sample_rate: 24000
+  stream: true
+  lang: en
+  level: 1
+  expressive_tags: true
 llm:
   provider: openai
   model: qwen4-35b-a3b
