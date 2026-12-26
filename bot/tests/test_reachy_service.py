@@ -27,6 +27,7 @@ from services.moves import (
     CONTROL_LOOP_FREQUENCY_HZ,
     MovementManager,
     REST_ANTENNAS,
+    SLEEP_ANTENNAS,
 )
 from services.processor import ReachyWobblerProcessor
 from services.reachy_service import ReachyService
@@ -47,6 +48,7 @@ class FakeMotionManager:
         self.moves = []
         self.thinking = []
         self.speaking = []
+        self.sleeping = []
         self.stopped = False
 
     def start(self):
@@ -66,6 +68,9 @@ class FakeMotionManager:
 
     def set_speaking(self, speaking):
         self.speaking.append(speaking)
+
+    def set_sleeping(self, sleeping):
+        self.sleeping.append(sleeping)
 
     def queue_move(self, move):
         self.moves.append(move)
@@ -241,6 +246,46 @@ class MovementManagerTests(unittest.TestCase):
         self.assertEqual(body_yaw, 0.0)
         self.assertEqual(head.shape, (4, 4))
 
+    def test_sleep_suppresses_tracking_and_breathing_until_wake(self):
+        provider = Mock()
+        provider.current_gaze.return_value = SimpleNamespace(
+            x=1.0, y=0.5, face_detected=True, looking_at_robot=True
+        )
+        controller = Mock()
+        controller.step.return_value = SimpleNamespace(
+            head_pitch_rad=0.1, head_yaw_rad=0.2, body_yaw_rad=-0.1
+        )
+        robot = Mock()
+        manager = MovementManager(
+            robot, gaze_controller=controller, gaze_provider=provider
+        )
+
+        manager.set_sleeping(True)
+        manager._update_face_tracking(10.0)
+        self.assertEqual(manager.state.face_tracking_offsets, (0.0,) * 6)
+        self.assertEqual(manager.state.gaze_body_yaw, 0.0)
+        provider.current_gaze.assert_not_called()
+        controller.step.assert_not_called()
+
+        manager.state.last_activity_time = 0.0
+        manager._manage_breathing(10.0)
+        robot.get_current_joint_positions.assert_not_called()
+        self.assertFalse(any(isinstance(move, BreathingMove) for move in manager.move_queue))
+
+        manager.set_sleeping(False)
+        manager._update_face_tracking(10.2)
+        provider.current_gaze.assert_called_once()
+        controller.step.assert_called_once()
+        self.assertEqual(
+            manager.state.face_tracking_offsets, (0.0, 0.0, 0.0, 0.0, 0.1, 0.2)
+        )
+        self.assertEqual(manager.state.gaze_body_yaw, -0.1)
+
+    def test_sleep_antennas_stay_outside_backlash_zone(self):
+        self.assertEqual(SLEEP_ANTENNAS, (-0.45, 0.45))
+        self.assertLess(SLEEP_ANTENNAS[0], -0.08)
+        self.assertGreater(SLEEP_ANTENNAS[1], 0.08)
+
     def test_antenna_deadband_suppresses_micro_deltas(self):
         robot = Mock()
         manager = MovementManager(robot)
@@ -397,6 +442,22 @@ class ReachyServiceTests(unittest.TestCase):
         service.stop_speaking_motion()
         self.assertEqual(service.wobbler.reset_count, 1)
         self.assertEqual(service.motion_manager.offsets[-1], (0.0,) * 6)
+
+    def test_sleep_state_is_forwarded_and_recorded(self):
+        service = ReachyService(mode="mock")
+        service.wobbler = FakeWobbler(lambda offsets: None)
+        service.motion_manager = FakeMotionManager(FakeRobot())
+
+        service.set_sleeping(True)
+        self.assertTrue(service.get_status()["sleeping"])
+        self.assertEqual(service.motion_manager.sleeping, [True])
+        self.assertEqual(service.events[-1], ("sleep", {"sleeping": True}))
+        self.assertEqual(service.wobbler.reset_count, 1)
+
+        service.set_sleeping(False)
+        self.assertFalse(service.get_status()["sleeping"])
+        self.assertEqual(service.motion_manager.sleeping, [True, False])
+        self.assertEqual(service.events[-1], ("sleep", {"sleeping": False}))
 
     def test_backchannel_cooldown_and_speaking_suppression(self):
         service = ReachyService(mode="mock")

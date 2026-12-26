@@ -56,6 +56,8 @@ from reachy_mini.utils.interpolation import (
     linear_pose_interpolation,
 )
 
+from .dance_emotion_moves import GotoQueueMove
+
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,9 @@ CONTROL_LOOP_FREQUENCY_HZ = 50.0  # Hz - Match the Reachy Mini servo control loo
 # gearboxes sit in an unstable backlash equilibrium and visibly quiver; a
 # +/-10 deg offset loads them in one direction instead.
 REST_ANTENNAS: Tuple[float, float] = (-0.1745, 0.1745)
+
+# Tucked sleep antennas remain well outside the XL-330 backlash zone.
+SLEEP_ANTENNAS: Tuple[float, float] = (-0.45, 0.45)
 
 # Antenna command deadband (rad): deltas smaller than this are not re-sent to
 # the servos, suppressing micro-step target jitter / hunting.
@@ -306,6 +311,7 @@ class MovementManager:
         self._last_doa_poll_ts: float = float("-inf")
         self._doa_poll_interval_s: float = 0.125
         self._speaking: bool = False
+        self._sleeping: bool = False
         self._gaze_state_lock = threading.Lock()
 
         # Single timing source for durations
@@ -413,6 +419,66 @@ class MovementManager:
         with self._gaze_state_lock:
             self._speaking = bool(speaking)
 
+    def set_sleeping(self, sleeping: bool) -> None:
+        """Enter or leave the bounded sleep pose without hardware I/O here."""
+        sleeping = bool(sleeping)
+        was_sleeping = self._sleeping
+        self._sleeping = sleeping
+
+        if sleeping:
+            if self._gaze_controller is not None and hasattr(self._gaze_controller, "reset"):
+                try:
+                    self._gaze_controller.reset()
+                except Exception as exc:
+                    logger.warning("Could not reset Reachy gaze for sleep: %s", exc)
+
+            # Do not let staged offsets become visible after the sleep pose starts.
+            with self._speech_offsets_lock:
+                self._pending_speech_offsets = (0.0,) * 6
+                self._speech_offsets_dirty = False
+            with self._face_offsets_lock:
+                self._pending_face_offsets = (0.0,) * 6
+                self._face_offsets_dirty = False
+            self.state.speech_offsets = (0.0,) * 6
+            self.state.face_tracking_offsets = (0.0,) * 6
+            self.state.gaze_body_yaw = 0.0
+            self._last_gaze_step_ts = None
+
+            if not was_sleeping:
+                primary = self.state.last_primary_pose
+                if primary is None:
+                    primary = (
+                        create_head_pose(0, 0, 0, 0, 0, 0, degrees=True),
+                        REST_ANTENNAS,
+                        0.0,
+                    )
+                start_head, start_antennas, start_body_yaw = clone_full_body_pose(primary)
+                sleep_move = GotoQueueMove(
+                    target_head_pose=create_head_pose(
+                        x=0,
+                        y=0,
+                        z=-0.008,
+                        roll=0,
+                        pitch=18.0,
+                        yaw=0,
+                        degrees=True,
+                        mm=False,
+                    ),
+                    start_head_pose=start_head,
+                    target_antennas=SLEEP_ANTENNAS,
+                    start_antennas=start_antennas,
+                    target_body_yaw=0.0,
+                    start_body_yaw=start_body_yaw,
+                    duration=1.0,
+                )
+                # Replace any active/queued motion with one bounded sleep move.
+                self.clear_move_queue()
+                self.queue_move(sleep_move)
+                self.state.update_activity()
+        else:
+            # Delay breathing briefly after waking, then resume neutral motion.
+            self.state.update_activity()
+
     def set_moving_state(self, duration: float) -> None:
         """Mark the robot as actively moving for the provided duration.
 
@@ -479,6 +545,12 @@ class MovementManager:
         if face_offsets is not None:
             self.state.face_tracking_offsets = face_offsets
             self.state.update_activity()
+
+        if self._sleeping:
+            # New producers may still be running briefly during a transition.
+            self.state.speech_offsets = (0.0,) * 6
+            self.state.face_tracking_offsets = (0.0,) * 6
+            self.state.gaze_body_yaw = 0.0
 
     def _handle_command(self, command: str, payload: Any, current_time: float) -> None:
         """Handle a single cross-thread command."""
@@ -566,6 +638,13 @@ class MovementManager:
 
     def _manage_breathing(self, current_time: float) -> None:
         """Manage automatic breathing when idle."""
+        if self._sleeping:
+            if isinstance(self.state.current_move, BreathingMove):
+                self.state.current_move = None
+                self.state.move_start_time = None
+            self._breathing_active = False
+            return
+
         if (
             self.state.current_move is None
             and not self.move_queue
@@ -799,6 +878,12 @@ class MovementManager:
 
     def _update_face_tracking(self, current_time: float) -> None:
         """Update vision-based offsets from the gaze controller or camera worker."""
+        if self._sleeping:
+            # In particular, do not poll camera, gaze, or DoA providers asleep.
+            self.state.face_tracking_offsets = (0.0,) * 6
+            self.state.gaze_body_yaw = 0.0
+            return
+
         if self._gaze_controller is not None:
             dt = (
                 0.02

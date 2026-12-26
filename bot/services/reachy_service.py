@@ -76,6 +76,7 @@ class ReachyService:
         self.wobbler = None
         self.connected = mode == "mock"
         self._listening = True
+        self._sleeping = False
         self._bot_is_speaking = False
         self._nod_count = 0
         self._last_nod_at = float("-inf")
@@ -212,6 +213,25 @@ class ReachyService:
                 motion_manager.set_speaking(bool(speaking))
             except Exception as exc:
                 logger.warning("Could not update Reachy speaking gaze state: %s", exc)
+
+    def set_sleeping(self, sleeping: bool) -> None:
+        """Set the service sleep state and forward it to motion control."""
+        self._sleeping = bool(sleeping)
+        if self._sleeping and self.wobbler is not None:
+            # The caller normally sleeps only after speech has stopped; resetting
+            # the wobbler is nevertheless safe and prevents residual sway.
+            try:
+                self.stop_speaking_motion()
+            except Exception as exc:
+                logger.warning("Could not stop Reachy speech motion for sleep: %s", exc)
+
+        motion_manager = self.motion_manager
+        if motion_manager is not None and hasattr(motion_manager, "set_sleeping"):
+            try:
+                motion_manager.set_sleeping(self._sleeping)
+            except Exception as exc:
+                logger.warning("Could not update Reachy sleep state: %s", exc)
+        self._record("sleep", sleeping=self._sleeping)
 
     def set_thinking(self, thinking: bool) -> None:
         """Record and forward the thinking state for gentle gaze aversion."""
@@ -381,6 +401,7 @@ class ReachyService:
             "mode": self.mode,
             "connected": self.connected,
             "listening": self._listening,
+            "sleeping": self._sleeping,
             "speaking": self._bot_is_speaking,
             "nod_count": self._nod_count,
             "event_count": len(self._events),
