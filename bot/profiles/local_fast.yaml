@@ -10,7 +10,7 @@ stt:
 tts:
   provider: openai_http
   model: caesura-0-6b
-  voice: emma
+  voice: grace
   base_url: null
   sample_rate: 24000
   stream: true

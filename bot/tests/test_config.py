@@ -83,7 +83,7 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(lf.stt.model, "nemotron-3-5-asr-0-6b")
         self.assertEqual(lf.tts.provider, "openai_http")
         self.assertEqual(lf.tts.model, "caesura-0-6b")
-        self.assertEqual(lf.tts.voice, "emma")
+        self.assertEqual(lf.tts.voice, "grace")
         self.assertEqual(lf.llm.provider, "openai")
         self.assertEqual(lf.llm.model, "qwen4-35b-a3b")
         self.assertEqual(lf.llm.reasoning_effort, "none")
@@ -388,7 +388,7 @@ class TestEnvOverrides(unittest.TestCase):
         }
         loaded = cfg.load_config(profile="mock", environ=env)
         self.assertEqual(loaded.stt.model, "nemotron-3-5-asr-0-6b")
-        self.assertEqual(loaded.tts.voice, "emma")
+        self.assertEqual(loaded.tts.voice, "grace")
         self.assertEqual(loaded.robot.port, 8000)
         self.assertIsNone(loaded.stt.base_url)
 
@@ -547,7 +547,7 @@ class TestTTSConfigCaesuraDefaults(unittest.TestCase):
     def test_tts_config_defaults(self):
         tts = cfg.TTSConfig()
         self.assertEqual(tts.model, "caesura-0-6b")
-        self.assertEqual(tts.voice, "emma")
+        self.assertEqual(tts.voice, "grace")
         self.assertEqual(tts.sample_rate, 24000)
         self.assertEqual(tts.speed, 1.0)
         self.assertTrue(tts.stream)
@@ -573,7 +573,7 @@ class TestTTSConfigCaesuraDefaults(unittest.TestCase):
             with self.subTest(profile=name):
                 tts = cfg.load_config(profile=name, environ={}).tts
                 self.assertEqual(tts.model, "caesura-0-6b", name)
-                self.assertEqual(tts.voice, "emma", name)
+                self.assertEqual(tts.voice, "grace", name)
                 self.assertTrue(tts.stream, name)
                 self.assertEqual(tts.lang, "en", name)
                 self.assertEqual(tts.level, 1, name)

@@ -78,14 +78,14 @@ class TTSConfig(_BaseConfig):
     """Text-to-speech backend settings.
 
     Defaults target Caesura 0.6B (v1.3) served behind an OpenAI-compatible
-    ``/audio/speech`` endpoint: English female voice ``emma``, streaming on,
+    ``/audio/speech`` endpoint: English female voice ``grace``, streaming on,
     and the expressive-knob defaults (lively delivery, expressive tags) the
     local model ships with. Endpoint and key always come from the environment.
     """
 
     provider: Literal["mock", "openai_http", "kokoro"] = "mock"
     model: str = "caesura-0-6b"
-    voice: str | None = "emma"
+    voice: str | None = "grace"
     base_url: str | None = None
     api_key_env: str = "OPENAI_API_KEY"
     sample_rate: int = 24000
