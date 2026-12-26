@@ -81,7 +81,8 @@ class TestLoadProfiles(unittest.TestCase):
         self.assertEqual(lf.stt.provider, "openai_http")
         self.assertEqual(lf.stt.model, "nemotron-3-5-asr-0-6b")
         self.assertEqual(lf.tts.provider, "openai_http")
-        self.assertEqual(lf.tts.voice, "Harper")
+        self.assertEqual(lf.tts.model, "spero-1")
+        self.assertEqual(lf.tts.voice, "spero-f1")
         self.assertEqual(lf.llm.provider, "openai")
         self.assertEqual(lf.llm.model, "qwen4-35b-a3b")
         self.assertEqual(lf.llm.reasoning_effort, "none")
@@ -281,7 +282,7 @@ class TestEnvOverrides(unittest.TestCase):
         }
         loaded = cfg.load_config(profile="mock", environ=env)
         self.assertEqual(loaded.stt.model, "nemotron-3-5-asr-0-6b")
-        self.assertIsNone(loaded.tts.voice)
+        self.assertEqual(loaded.tts.voice, "spero-f1")
         self.assertEqual(loaded.robot.port, 8000)
         self.assertIsNone(loaded.stt.base_url)
 

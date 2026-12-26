@@ -77,8 +77,8 @@ class TTSConfig(_BaseConfig):
     """Text-to-speech backend settings."""
 
     provider: Literal["mock", "openai_http", "kokoro"] = "mock"
-    model: str = "phonon-31m"
-    voice: str | None = None
+    model: str = "spero-1"
+    voice: str | None = "spero-f1"
     base_url: str | None = None
     api_key_env: str = "OPENAI_API_KEY"
     sample_rate: int = 24000

@@ -9,8 +9,8 @@ stt:
   sample_rate: 16000
 tts:
   provider: openai_http
-  model: phonon-31m
-  voice: Harper
+  model: spero-1
+  voice: spero-f1
   base_url: null
   sample_rate: 24000
 llm:
