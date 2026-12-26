@@ -2,12 +2,16 @@
 
 Reachy Mini's USB camera is exposed directly as V4L2 (e.g. ``/dev/video2``)
 and can be polled at low FPS.  Detection prefers the bundled Pollen Robotics
-YuNet ONNX face detector (``reachy_mini.vision.face_detector.FaceDetector``,
-~2 ms/frame on CPU at 320 px width) and automatically falls back to OpenCV's
-Haar cascade when YuNet is unavailable.  This provider keeps a tiny CPU
-footprint: frames are downscaled to <= 320 px wide, processed by a single
-daemon thread, and are never written to disk.  Every failure mode degrades
-to "no face" instead of raising.
+YuNet ONNX face detector (``reachy_mini.vision.face_detector.FaceDetector``) and
+automatically falls back to OpenCV's Haar cascade when YuNet is unavailable.
+This provider keeps a tiny CPU footprint: frames are downscaled to <= 640 px
+wide, processed by a single daemon thread, and are never written to disk.
+Every failure mode degrades to "no face" instead of raising.
+
+Reachy Mini ships an ultra-wide (~120 deg) lens, so at a normal desk distance
+(~1 m) a face occupies only ~4-5 % of the frame width.  The detection width
+and default ``min_face_ratio`` are tuned for that geometry: 640 px keeps the
+detector crisp while 0.025 lets desk-distance faces count as "looking".
 """
 
 from __future__ import annotations
@@ -69,7 +73,7 @@ class UsbCameraGazeProvider:
     """
 
     #: Frames are downscaled to this width (or less) before detection.
-    MAX_WIDTH = 320
+    MAX_WIDTH = 640
 
     def __init__(
         self,
@@ -77,7 +81,7 @@ class UsbCameraGazeProvider:
         *,
         poll_hz: float = 3.0,
         max_offset: float = 0.65,
-        min_face_ratio: float = 0.05,
+        min_face_ratio: float = 0.025,
         stale_after_s: float = 1.5,
         score_threshold: float = 0.5,
         capture_factory: Callable[[Any], Any] | None = None,
@@ -156,6 +160,14 @@ class UsbCameraGazeProvider:
                 except Exception:
                     pass
                 capture = cv2.VideoCapture(device)
+            if capture is not None and capture.isOpened():
+                # Keep V4L2 returning the freshest frame, never a stale
+                # multi-frame buffer (best-effort; not all backends
+                # support CAP_PROP_BUFFERSIZE).
+                try:
+                    capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except Exception:
+                    pass
         if capture is None or not capture.isOpened():
             if capture is not None:
                 try:

@@ -171,35 +171,35 @@ class PollOnceGeometryTests(unittest.TestCase):
         return provider, capture, detector
 
     def test_centered_face_is_looking_at_robot(self):
-        # 640x480 frame downscales to 320x240; face centred in that space.
-        provider, _, detector = self._provider(np.array([[110, 70, 100, 100]]))
+        # 640x480 frame is at MAX_WIDTH, so no downscale; face centred.
+        provider, _, detector = self._provider(np.array([[270, 190, 100, 100]]))
         reading = provider.poll_once()
         self.assertTrue(reading.face_detected)
         self.assertTrue(reading.looking_at_robot)
         self.assertAlmostEqual(reading.x, 0.0, places=6)
         self.assertAlmostEqual(reading.y, 0.0, places=6)
-        self.assertEqual(detector.last_shape, (240, 320))  # downscaled, grayscale
+        self.assertEqual(detector.last_shape, (480, 640))  # grayscale, full width
 
     def test_color_frames_are_converted(self):
         color = np.zeros((480, 640, 3), dtype=np.uint8)
         provider, _, detector = self._provider(
-            np.array([[110, 70, 100, 100]]), frame=color
+            np.array([[270, 190, 100, 100]]), frame=color
         )
         reading = provider.poll_once()
         self.assertTrue(reading.face_detected)
-        self.assertEqual(detector.last_shape, (240, 320))
+        self.assertEqual(detector.last_shape, (480, 640))
 
     def test_off_center_face_not_looking(self):
-        # centre x = 280/320 -> x = 0.75 > max_offset (0.65 default)
-        provider, _, _ = self._provider(np.array([[250, 100, 60, 60]]))
+        # centre x = 530/640 -> x = 0.65625 > max_offset (0.65 default)
+        provider, _, _ = self._provider(np.array([[500, 100, 60, 60]]))
         reading = provider.poll_once()
         self.assertTrue(reading.face_detected)
         self.assertFalse(reading.looking_at_robot)
         self.assertGreater(abs(reading.x), 0.45)
 
     def test_tiny_distant_face_not_looking(self):
-        # width ratio 20/320 = 0.0625; below the explicit 0.08 threshold
-        # (the 0.05 default accepts it, so pin the stricter value here).
+        # width ratio 20/640 = 0.03125; below the explicit 0.08 threshold
+        # (the 0.025 default accepts it, so pin the stricter value here).
         provider, _, _ = self._provider(
             np.array([[150, 100, 20, 20]]), min_face_ratio=0.08
         )
@@ -208,7 +208,7 @@ class PollOnceGeometryTests(unittest.TestCase):
         self.assertFalse(reading.looking_at_robot)
 
     def test_largest_face_wins(self):
-        faces = np.array([[10, 10, 20, 20], [110, 70, 100, 100]])
+        faces = np.array([[10, 10, 20, 20], [270, 190, 100, 100]])
         provider, _, _ = self._provider(faces)
         reading = provider.poll_once()
         self.assertAlmostEqual(reading.x, 0.0, places=6)  # the big centred face
@@ -358,12 +358,12 @@ class YunetGeometryTests(unittest.TestCase):
         return provider, detector
 
     def test_centered_frontal_face_is_looking(self):
-        # 640x480 frame downscales to 320x240 BGR; face centred in that space.
+        # 640x480 frame is at MAX_WIDTH, so no downscale; face centred.
         face = FakeFace(
-            bbox=(110.0, 70.0, 100.0, 100.0),
-            left_eye=(135.0, 100.0),
-            right_eye=(185.0, 100.0),
-            nose=(160.0, 130.0),  # symmetric: on the eye midpoint
+            bbox=(270.0, 190.0, 100.0, 100.0),
+            left_eye=(295.0, 220.0),
+            right_eye=(345.0, 220.0),
+            nose=(320.0, 250.0),  # symmetric: on the eye midpoint
         )
         provider, detector = self._provider([face])
         reading = provider.poll_once()
@@ -371,14 +371,46 @@ class YunetGeometryTests(unittest.TestCase):
         self.assertTrue(reading.looking_at_robot)
         self.assertAlmostEqual(reading.x, 0.0, places=6)
         self.assertAlmostEqual(reading.y, 0.0, places=6)
-        self.assertEqual(detector.last_shape, (240, 320, 3))  # BGR, downscaled
+        self.assertEqual(detector.last_shape, (480, 640, 3))  # BGR, full width
+
+    def test_wide_angle_desk_distance_face_is_looking(self):
+        # Reachy Mini's ~120 deg lens: at ~1 m a face is only ~4.4 % of the
+        # frame width (fw=28 on the 640x360 downscaled frame) -- the old
+        # 0.05 min_face_ratio rejected this; the 0.025 default accepts it.
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        capture = FakeCapture([frame])
+        detector = FakeYunetDetector(
+            [
+                FakeFace(
+                    bbox=(306.0, 166.0, 28.0, 28.0),  # centred in 640x360
+                    left_eye=(313.0, 174.0),
+                    right_eye=(327.0, 174.0),
+                    nose=(320.0, 182.0),
+                    score=0.884,
+                )
+            ]
+        )
+        provider = UsbCameraGazeProvider(
+            device="/dev/fake-video",
+            capture_factory=lambda device: capture,
+            detector=detector,
+            clock=FakeClock(),
+        )
+        provider._capture = capture
+        provider._detector = detector
+        reading = provider.poll_once()
+        self.assertTrue(reading.face_detected)
+        self.assertTrue(reading.looking_at_robot)
+        self.assertAlmostEqual(reading.x, 0.0, places=6)
+        self.assertAlmostEqual(reading.y, 0.0, places=6)
+        self.assertEqual(detector.last_shape, (360, 640, 3))  # downscaled BGR
 
     def test_profile_face_detected_but_not_looking(self):
         face = FakeFace(
-            bbox=(110.0, 70.0, 100.0, 100.0),
-            left_eye=(135.0, 100.0),
-            right_eye=(185.0, 100.0),
-            nose=(205.0, 130.0),  # 45 px off midpoint > 0.35 * 100 -> turned
+            bbox=(270.0, 190.0, 100.0, 100.0),
+            left_eye=(295.0, 220.0),
+            right_eye=(345.0, 220.0),
+            nose=(365.0, 250.0),  # 45 px off midpoint > 0.35 * 100 -> turned
         )
         provider, _ = self._provider([face])
         reading = provider.poll_once()
@@ -393,10 +425,10 @@ class YunetGeometryTests(unittest.TestCase):
             nose=(20.0, 24.0),
         )
         big = FakeFace(
-            bbox=(110.0, 70.0, 100.0, 100.0),
-            left_eye=(135.0, 100.0),
-            right_eye=(185.0, 100.0),
-            nose=(160.0, 130.0),
+            bbox=(270.0, 190.0, 100.0, 100.0),
+            left_eye=(295.0, 220.0),
+            right_eye=(345.0, 220.0),
+            nose=(320.0, 250.0),
         )
         provider, _ = self._provider([small, big])
         reading = provider.poll_once()
@@ -405,7 +437,7 @@ class YunetGeometryTests(unittest.TestCase):
 
     def test_missing_landmarks_treated_as_frontal(self):
         face = FakeFace(
-            bbox=(110.0, 70.0, 100.0, 100.0),
+            bbox=(270.0, 190.0, 100.0, 100.0),
             left_eye=None,
             right_eye=None,
             nose=None,
