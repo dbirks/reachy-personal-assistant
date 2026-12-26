@@ -7,7 +7,7 @@ import json
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -34,6 +34,7 @@ from tools.job_manager import (
 )
 from tools.vision_tool import OnDemandVisionTool
 from tools.web_search import SearchResult, async_web_search, format_search_results
+from tools.volume_tool import SpeakerVolumeController
 
 
 async def wait_for_status(job, status: str) -> None:
@@ -545,6 +546,95 @@ class AsyncToolTests(unittest.IsolatedAsyncioTestCase):
         await injector.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
         callback.assert_awaited_once()
         self.assertEqual(len(context.messages), 1)
+
+
+class VolumeToolTests(unittest.IsolatedAsyncioTestCase):
+    @patch("tools.volume_tool.subprocess.run", side_effect=AssertionError("real pactl"))
+    def test_volume_up_down_set_and_clamp_with_fake_pactl(self, _run) -> None:
+        state = {"volume": 95}
+        commands = []
+
+        def runner(command):
+            commands.append(command)
+            if command[1] == "get-sink-volume":
+                return SimpleNamespace(
+                    returncode=0, stdout=f"Volume: {state['volume']}%"
+                )
+            if command[1] == "set-sink-volume":
+                state["volume"] = int(command[-1].rstrip("%"))
+            return SimpleNamespace(returncode=0, stdout="")
+
+        controller = SpeakerVolumeController(sink="test-sink", runner=runner)
+        self.assertEqual(
+            controller.adjust("get"), {"status": "ok", "volume_percent": 95}
+        )
+        self.assertEqual(
+            controller.adjust("up"),
+            {"status": "ok", "action": "up", "volume_percent": 100},
+        )
+        state["volume"] = 15
+        self.assertEqual(
+            controller.adjust("down", step=50),
+            {"status": "ok", "action": "down", "volume_percent": 10},
+        )
+        self.assertEqual(
+            controller.adjust("set", level=5),
+            {"status": "ok", "action": "set", "volume_percent": 10},
+        )
+        self.assertEqual(
+            controller.adjust("set", level=150),
+            {"status": "ok", "action": "set", "volume_percent": 100},
+        )
+        self.assertEqual(
+            commands,
+            [
+                ["pactl", "get-sink-volume", "test-sink"],
+                ["pactl", "get-sink-volume", "test-sink"],
+                ["pactl", "set-sink-mute", "test-sink", "0"],
+                ["pactl", "set-sink-volume", "test-sink", "100%"],
+                ["pactl", "get-sink-volume", "test-sink"],
+                ["pactl", "set-sink-mute", "test-sink", "0"],
+                ["pactl", "set-sink-volume", "test-sink", "10%"],
+                ["pactl", "set-sink-mute", "test-sink", "0"],
+                ["pactl", "set-sink-volume", "test-sink", "10%"],
+                ["pactl", "set-sink-mute", "test-sink", "0"],
+                ["pactl", "set-sink-volume", "test-sink", "100%"],
+            ],
+        )
+
+    async def test_schema_and_registration_include_volume_tool(self) -> None:
+        schema = build_async_tools_schema(include_volume=True)
+        volume_schema = next(
+            tool for tool in schema.standard_tools
+            if tool.name == "adjust_speaker_volume"
+        )
+        self.assertEqual(volume_schema.required, ["action"])
+        self.assertEqual(
+            volume_schema.properties["action"]["enum"],
+            ["up", "down", "set", "get"],
+        )
+
+        calls = []
+
+        def volume_handler(*, action, level, step):
+            calls.append((action, level, step))
+            return {"status": "ok", "volume_percent": 60}
+
+        llm = FakeLLM()
+        register_async_tools(llm, object(), volume_handler=volume_handler)
+        registration = llm.registrations["adjust_speaker_volume"]
+        self.assertFalse(registration["cancel_on_interruption"])
+        callback = AsyncMock()
+        params = SimpleNamespace(
+            arguments={"action": "set", "level": 60},
+            result_callback=callback,
+        )
+        await registration["handler"](params)
+        self.assertEqual(calls, [("set", 60, None)])
+        self.assertEqual(
+            callback.await_args.args[0],
+            {"status": "ok", "volume_percent": 60},
+        )
 
 
 class VisionToolTests(unittest.IsolatedAsyncioTestCase):

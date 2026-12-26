@@ -36,8 +36,10 @@ ASYNC_WEB_TOOLS_INSTRUCTION = (
 )
 
 
-def build_async_tools_schema(include_vision: bool = False) -> ToolsSchema:
-    """Describe background-job tools and, optionally, on-demand vision."""
+def build_async_tools_schema(
+    include_vision: bool = False, include_volume: bool = False
+) -> ToolsSchema:
+    """Describe background, vision, and optional speaker-volume tools."""
     functions = [
         FunctionSchema(
             name="delegate_background_task",
@@ -93,6 +95,36 @@ def build_async_tools_schema(include_vision: bool = False) -> ToolsSchema:
                 required=["question"],
             )
         )
+    if include_volume:
+        functions.append(
+            FunctionSchema(
+                name="adjust_speaker_volume",
+                description=(
+                    "Turn Reachy's speaker volume up or down, set it to a "
+                    "percentage (10 to 100), or check the current volume."
+                ),
+                properties={
+                    "action": {
+                        "type": "string",
+                        "enum": ["up", "down", "set", "get"],
+                        "description": "Volume action to take.",
+                    },
+                    "level": {
+                        "type": "integer",
+                        "description": (
+                            "Target volume percentage (10 to 100) when action is set."
+                        ),
+                    },
+                    "step": {
+                        "type": "integer",
+                        "description": (
+                            "Optional step size in percent (default 15) for up or down."
+                        ),
+                    },
+                },
+                required=["action"],
+            )
+        )
     return ToolsSchema(standard_tools=functions)
 
 
@@ -105,6 +137,7 @@ def register_async_tools(
     job_manager: BackgroundJobManager,
     *,
     vision_handler: Callable[[str], Awaitable[str]] | None = None,
+    volume_handler: Callable[..., Any] | None = None,
 ) -> None:
     """Register tools whose work survives user barge-in."""
 
@@ -172,6 +205,28 @@ def register_async_tools(
                 await _result(params, {"status": "error", "error": "Vision request failed."})
 
         registrations.append(("describe_camera_view", vision))
+
+    if volume_handler is not None:
+
+        async def volume(params: FunctionCallParams) -> None:
+            arguments = params.arguments or {}
+            try:
+                result = await asyncio.to_thread(
+                    volume_handler,
+                    action=arguments.get("action"),
+                    level=arguments.get("level"),
+                    step=arguments.get("step"),
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+                await _result(params, result)
+            except Exception:
+                await _result(
+                    params,
+                    {"status": "error", "error": "Volume adjustment failed."},
+                )
+
+        registrations.append(("adjust_speaker_volume", volume))
 
     for name, handler in registrations:
         llm.register_function(name, handler, cancel_on_interruption=False)

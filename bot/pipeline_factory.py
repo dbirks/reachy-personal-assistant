@@ -58,6 +58,7 @@ make_mock_slow_runner = None
 build_async_tools_schema = None
 ASYNC_WEB_TOOLS_INSTRUCTION = None
 register_async_tools = None
+SpeakerVolumeController = None
 NaturalPauseResultInjector = None
 AttentionGateProcessor = None
 UsbCameraGazeProvider = None
@@ -627,13 +628,27 @@ def build_pipeline(
     supports_register = callable(getattr(llm, "register_function", None))
     async_tools_active = async_tools_requested and supports_register
     tools_schema = None
+    volume_ctrl = None
     if async_tools_active:
         include_vision = bool(
             getattr(getattr(config, "robot", None), "camera_enabled", False)
         )
-        tools_schema = _load(
+        volume_enabled = (
+            getattr(config, "transport", "webrtc") == "reachy_local"
+            or getattr(getattr(config, "robot", None), "mode", "mock") == "robot"
+        )
+        schema_kwargs: dict[str, Any] = {"include_vision": include_vision}
+        if volume_enabled:
+            schema_kwargs["include_volume"] = True
+            volume_ctrl = _load(
+                "SpeakerVolumeController", "tools.volume_tool", "bot.tools.volume_tool"
+            )()
+        schema_builder = _load(
             "build_async_tools_schema", "tools.async_tools", "bot.tools.async_tools"
-        )(include_vision=include_vision)
+        )
+        tools_schema = schema_builder(
+            **_supported_kwargs(schema_builder, schema_kwargs)
+        )
     if config.llm.provider == "openai":
         context_kwargs: dict[str, Any] = {"messages": []}
         if tools_schema is not None:
@@ -750,9 +765,17 @@ def build_pipeline(
 
     result_injector = None
     if async_tools_active:
-        _load(
+        register_tools = _load(
             "register_async_tools", "tools.async_tools", "bot.tools.async_tools"
-        )(llm, job_manager)
+        )
+        register_kwargs: dict[str, Any] = {}
+        if volume_ctrl is not None:
+            register_kwargs["volume_handler"] = volume_ctrl.adjust
+        register_tools(
+            llm,
+            job_manager,
+            **_supported_kwargs(register_tools, register_kwargs),
+        )
         result_injector = _load(
             "NaturalPauseResultInjector",
             "tools.async_tools",
