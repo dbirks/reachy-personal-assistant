@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from loguru import logger
+from pipecat.frames.frames import TTSSpeakFrame
 from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -41,6 +42,7 @@ OpenAIHttpTTSService = None
 create_chat_llm = None
 SpokenTextSanitizerProcessor = None
 TTSExpressionProcessor = None
+TTSExpressionFrame = None
 EXPRESSIVE_TTS_INSTRUCTION = None
 ReachyService = None
 ReachyWobblerProcessor = None
@@ -59,6 +61,8 @@ make_openai_backend_runner = None
 make_mock_slow_runner = None
 build_async_tools_schema = None
 ASYNC_WEB_TOOLS_INSTRUCTION = None
+ROBOT_MOTION_TOOLS_INSTRUCTION = None
+PeekabooGame = None
 register_async_tools = None
 SpeakerVolumeController = None
 NaturalPauseResultInjector = None
@@ -583,6 +587,11 @@ def build_pipeline(
         config.llm.provider == "openai"
         and (enable_async_tools or job_manager is not None or tools_enabled)
     )
+    motion_tools_enabled = (
+        getattr(config, "transport", "webrtc") == "reachy_local"
+        or getattr(getattr(config, "robot", None), "mode", "mock")
+        in {"robot", "sim"}
+    )
     attention_mode = getattr(
         getattr(config, "attention", None), "mode", "open"
     ) or "open"
@@ -597,6 +606,14 @@ def build_pipeline(
             instructions.append(
                 _load(
                     "ASYNC_WEB_TOOLS_INSTRUCTION",
+                    "tools.async_tools",
+                    "bot.tools.async_tools",
+                )
+            )
+        if async_tools_requested and motion_tools_enabled:
+            instructions.append(
+                _load(
+                    "ROBOT_MOTION_TOOLS_INSTRUCTION",
                     "tools.async_tools",
                     "bot.tools.async_tools",
                 )
@@ -676,6 +693,8 @@ def build_pipeline(
             or getattr(getattr(config, "robot", None), "mode", "mock") == "robot"
         )
         schema_kwargs: dict[str, Any] = {"include_vision": include_vision}
+        if motion_tools_enabled:
+            schema_kwargs["include_motion"] = True
         if volume_enabled:
             schema_kwargs["include_volume"] = True
             volume_ctrl = _load(
@@ -831,6 +850,50 @@ def build_pipeline(
             "register_async_tools", "tools.async_tools", "bot.tools.async_tools"
         )
         register_kwargs: dict[str, Any] = {}
+        if motion_tools_enabled and reachy_service is not None:
+            dance_handler = getattr(reachy_service, "play_dance", None)
+            emotion_handler = getattr(reachy_service, "play_emotion", None)
+            if callable(dance_handler):
+                register_kwargs["dance_handler"] = dance_handler
+            if callable(emotion_handler):
+                register_kwargs["emotion_handler"] = emotion_handler
+
+            async def _speak_peekaboo(
+                phrase: str, emotion: str, level: int
+            ) -> None:
+                async def push(frame: Any) -> None:
+                    push_frame = getattr(llm, "push_frame", None)
+                    if callable(push_frame):
+                        result = push_frame(frame)
+                        if inspect.isawaitable(result):
+                            await result
+                        return
+                    queue_frame = getattr(tts, "queue_frame", None)
+                    if callable(queue_frame):
+                        result = queue_frame(frame)
+                        if inspect.isawaitable(result):
+                            await result
+
+                try:
+                    expression_cls = _load(
+                        "TTSExpressionFrame",
+                        *_project_modules("tts_expression"),
+                    )
+                except ImportError:
+                    expression_cls = None
+                if expression_cls is not None:
+                    await push(expression_cls(emotion=emotion, level=level))
+                await push(
+                    TTSSpeakFrame(text=phrase, append_to_context=False)
+                )
+
+            peekaboo_game = _load(
+                "PeekabooGame", "tools.peekaboo_tool", "bot.tools.peekaboo_tool"
+            )(reachy_service=reachy_service, speak=_speak_peekaboo)
+            peekaboo_handler = getattr(peekaboo_game, "play", None)
+            if callable(peekaboo_handler):
+                register_kwargs["peekaboo_handler"] = peekaboo_handler
+
         if volume_ctrl is not None:
             register_kwargs["volume_handler"] = volume_ctrl.adjust
         if sleep_gate is not None:

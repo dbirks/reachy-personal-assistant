@@ -35,13 +35,24 @@ ASYNC_WEB_TOOLS_INSTRUCTION = (
     "real-time internet access while delegate_background_task is available."
 )
 
+ROBOT_MOTION_TOOLS_INSTRUCTION = (
+    "You have real motorized head, antenna, and body movements available; "
+    "never claim you cannot move your head or body. Call do_dance whenever "
+    "asked to dance, celebrate, or bust a move. Call play_emotion when asked "
+    "to act out or show a physical emotion such as happy, laughing, surprised, "
+    "curious, shy, sad, proud, or tired. Call play_peekaboo whenever a kid or "
+    "user asks to play peekaboo; let it run 3 to 5 physical and spoken rounds, "
+    "then wrap up with one cheerful line."
+)
+
 
 def build_async_tools_schema(
     include_vision: bool = False,
     include_volume: bool = False,
     include_sleep: bool = False,
+    include_motion: bool = False,
 ) -> ToolsSchema:
-    """Describe background, vision, volume, and optional sleep tools."""
+    """Describe background, vision, volume, sleep, and optional motion tools."""
     functions = [
         FunctionSchema(
             name="delegate_background_task",
@@ -103,7 +114,7 @@ def build_async_tools_schema(
                 name="adjust_speaker_volume",
                 description=(
                     "Turn Reachy's speaker volume up or down, set it to a "
-                    "percentage (10 to 100), or check the current volume."
+                    "percentage (10 to 150), or check the current volume."
                 ),
                 properties={
                     "action": {
@@ -114,7 +125,7 @@ def build_async_tools_schema(
                     "level": {
                         "type": "integer",
                         "description": (
-                            "Target volume percentage (10 to 100) when action is set."
+                            "Target volume percentage (10 to 150) when action is set."
                         ),
                     },
                     "step": {
@@ -142,11 +153,78 @@ def build_async_tools_schema(
                 required=[],
             )
         )
+    if include_motion:
+        functions.extend(
+            [
+                FunctionSchema(
+                    name="do_dance",
+                    description="Make Reachy physically dance or celebrate.",
+                    properties={
+                        "dance_name": {
+                            "type": "string",
+                            "description": (
+                                "Optional dance: groovy_sway_and_roll, "
+                                "jackson_square, headbanger_combo, "
+                                "side_to_side_sway, pendulum_swing, chicken_peck, "
+                                "polyrhythm_combo, or side_peekaboo. Omit or use "
+                                "random to pick a fun dance."
+                            ),
+                        }
+                    },
+                    required=[],
+                ),
+                FunctionSchema(
+                    name="play_emotion",
+                    description="Act out a physical emotion with Reachy's body.",
+                    properties={
+                        "emotion_name": {
+                            "type": "string",
+                            "description": (
+                                "Emotion to show: happy, laugh, surprised, curious, "
+                                "shy, sad, proud, loving, excited, thoughtful, or tired."
+                            ),
+                        }
+                    },
+                    required=["emotion_name"],
+                ),
+                FunctionSchema(
+                    name="play_peekaboo",
+                    description=(
+                        "Play synchronized physical and spoken peekaboo rounds."
+                    ),
+                    properties={
+                        "rounds": {
+                            "type": "integer",
+                            "description": (
+                                "Optional rounds from 3 to 5; omit for a random "
+                                "3 to 5 varied rounds."
+                            ),
+                        }
+                    },
+                    required=[],
+                ),
+            ]
+        )
     return ToolsSchema(standard_tools=functions)
 
 
 async def _result(params: FunctionCallParams, value: dict[str, Any]) -> None:
     await params.result_callback(value)
+
+
+async def _invoke_motion_handler(
+    handler: Callable[..., Any], **kwargs: Any
+) -> Any:
+    """Run sync motion handlers off-loop and await async handlers directly."""
+    if inspect.iscoroutinefunction(handler) or inspect.iscoroutinefunction(
+        getattr(handler, "__call__", None)
+    ):
+        result = handler(**kwargs)
+    else:
+        result = await asyncio.to_thread(handler, **kwargs)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
 
 
 def register_async_tools(
@@ -156,8 +234,11 @@ def register_async_tools(
     vision_handler: Callable[[str], Awaitable[str]] | None = None,
     volume_handler: Callable[..., Any] | None = None,
     sleep_handler: Callable[[], Any] | None = None,
+    dance_handler: Callable[..., Any] | None = None,
+    emotion_handler: Callable[..., Any] | None = None,
+    peekaboo_handler: Callable[..., Any] | None = None,
 ) -> None:
-    """Register tools whose work survives user barge-in."""
+    """Register background tools and optional bounded robot motion tools."""
 
     async def delegate(params: FunctionCallParams) -> None:
         raw_query = params.arguments.get("query")
@@ -265,8 +346,71 @@ def register_async_tools(
 
         registrations.append(("go_to_sleep", sleep))
 
+    if dance_handler is not None:
+
+        async def dance(params: FunctionCallParams) -> None:
+            arguments = params.arguments or {}
+            try:
+                kwargs = {}
+                dance_name = arguments.get("dance_name")
+                if dance_name is not None:
+                    kwargs["dance_name"] = dance_name
+                result = await _invoke_motion_handler(dance_handler, **kwargs)
+                await _result(params, result)
+            except Exception:
+                await _result(params, {"status": "error", "error": "Dance failed."})
+
+        registrations.append(("do_dance", dance))
+
+    if emotion_handler is not None:
+
+        async def emotion(params: FunctionCallParams) -> None:
+            arguments = params.arguments or {}
+            raw_emotion = arguments.get("emotion_name")
+            emotion_name = raw_emotion.strip() if isinstance(raw_emotion, str) else ""
+            if not emotion_name:
+                await _result(
+                    params,
+                    {"status": "error", "error": "emotion_name is required"},
+                )
+                return
+            try:
+                result = await _invoke_motion_handler(
+                    emotion_handler, emotion_name=emotion_name
+                )
+                await _result(params, result)
+            except Exception:
+                await _result(
+                    params, {"status": "error", "error": "Emotion request failed."}
+                )
+
+        registrations.append(("play_emotion", emotion))
+
+    if peekaboo_handler is not None:
+
+        async def peekaboo(params: FunctionCallParams) -> None:
+            arguments = params.arguments or {}
+            try:
+                kwargs = {}
+                rounds = arguments.get("rounds")
+                if rounds is not None:
+                    kwargs["rounds"] = rounds
+                result = await _invoke_motion_handler(peekaboo_handler, **kwargs)
+                await _result(params, result)
+            except Exception:
+                await _result(
+                    params,
+                    {"status": "error", "error": "Peekaboo game failed."},
+                )
+
+        registrations.append(("play_peekaboo", peekaboo))
+
     for name, handler in registrations:
-        llm.register_function(name, handler, cancel_on_interruption=False)
+        llm.register_function(
+            name,
+            handler,
+            cancel_on_interruption=(name == "play_peekaboo"),
+        )
 
 
 class NaturalPauseResultInjector(FrameProcessor):

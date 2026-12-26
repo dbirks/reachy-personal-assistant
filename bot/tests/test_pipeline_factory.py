@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.frames.frames import TTSSpeakFrame
 from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.transports.base_transport import BaseTransport, TransportParams
@@ -25,6 +26,8 @@ from turn.spoken_backchannel import SpokenBackchannelProcessor
 import main
 import pipeline_factory as factory
 from config import BotConfig
+from services.tts_expression import TTSExpressionFrame
+from tools.async_tools import ROBOT_MOTION_TOOLS_INSTRUCTION
 
 
 class MarkerProcessor(FrameProcessor):
@@ -175,6 +178,29 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
             doa_provider=doa_provider,
         )
 
+    def enable_motion_double(self):
+        self.reachy.play_dance = Mock(return_value={"status": "ok"})
+        self.reachy.play_emotion = Mock(return_value={"status": "ok"})
+        self.reachy.queue_peekaboo_hide = Mock(return_value=True)
+        self.reachy.queue_peekaboo_pop = Mock(return_value=True)
+        self.reachy.queue_peekaboo_neutral = Mock(return_value=True)
+
+    def build_with_captured_llm(self, config, llm):
+        captured = {}
+
+        def capture_build(config, *, api_key, base_url):
+            captured["config"] = config
+            return llm
+
+        with patch.object(factory, "build_llm", side_effect=capture_build):
+            built = self.build(
+                config=config,
+                use_default_llm=True,
+                enable_async_tools=True,
+                job_manager=object(),
+            )
+        return built, captured["config"]
+
     @staticmethod
     def processor_sequence(built):
         # Pipeline adds its own source and sink around the application processors.
@@ -324,6 +350,119 @@ class PipelineFactoryTests(unittest.IsolatedAsyncioTestCase):
         mock_register.assert_not_called()
         self.assertIsNone(mock_built.job_manager)
         self.assertIsNone(mock_built.sleep_gate)
+
+    async def test_robot_motion_tools_wire_prompt_schema_and_handlers(self):
+        config = self.config.model_copy(deep=True)
+        config.llm.provider = "openai"
+        config.robot.mode = "robot"
+        config.attention.mode = "natural"
+        config.attention.use_daemon_gaze = False
+        config.attention.use_usb_camera_gaze = False
+        config.attention.use_doa = False
+        self.enable_motion_double()
+        default_llm = MarkerProcessor("motion-llm")
+        default_llm.register_function = Mock()
+        default_llm.push_frame = AsyncMock()
+
+        with (
+            patch.object(
+                factory,
+                "RoomCueAnnotatorProcessor",
+                Mock(return_value=MarkerProcessor("room-cue")),
+            ),
+            patch.object(
+                factory,
+                "SemanticIgnoreProcessor",
+                Mock(return_value=MarkerProcessor("semantic-ignore")),
+            ),
+        ):
+            built, llm_config = self.build_with_captured_llm(config, default_llm)
+
+        self.assertIn(
+            ROBOT_MOTION_TOOLS_INSTRUCTION, llm_config.system_prompt
+        )
+        motion_names = {"do_dance", "play_emotion", "play_peekaboo"}
+        schema_names = {
+            tool.name for tool in built.context.tools.standard_tools
+        }
+        self.assertTrue(motion_names <= schema_names)
+        registrations = {
+            call.args[0]
+            for call in default_llm.register_function.call_args_list
+        }
+        self.assertTrue(motion_names <= registrations)
+
+    async def test_mock_browser_config_does_not_enable_motion_tools(self):
+        config = self.config.model_copy(deep=True)
+        config.llm.provider = "openai"
+        config.robot.mode = "mock"
+        config.transport = "webrtc"
+        self.enable_motion_double()
+        default_llm = MarkerProcessor("browser-llm")
+        default_llm.register_function = Mock()
+
+        built, llm_config = self.build_with_captured_llm(config, default_llm)
+
+        self.assertNotIn(
+            ROBOT_MOTION_TOOLS_INSTRUCTION, llm_config.system_prompt
+        )
+        motion_names = {"do_dance", "play_emotion", "play_peekaboo"}
+        schema_names = {
+            tool.name for tool in built.context.tools.standard_tools
+        }
+        self.assertFalse(motion_names & schema_names)
+        registrations = {
+            call.args[0]
+            for call in default_llm.register_function.call_args_list
+        }
+        self.assertFalse(motion_names & registrations)
+
+    async def test_peekaboo_handler_moves_and_pushes_expression_and_speech(self):
+        from tools.peekaboo_tool import PeekabooGame
+
+        async def no_sleep(_duration):
+            pass
+
+        class FastPeekabooGame(PeekabooGame):
+            def __init__(self, **kwargs):
+                super().__init__(sleep_fn=no_sleep, **kwargs)
+
+        config = self.config.model_copy(deep=True)
+        config.llm.provider = "openai"
+        config.robot.mode = "robot"
+        self.enable_motion_double()
+        default_llm = MarkerProcessor("peekaboo-llm")
+        default_llm.register_function = Mock()
+        default_llm.push_frame = AsyncMock()
+        with patch.object(factory, "PeekabooGame", FastPeekabooGame):
+            built, _ = self.build_with_captured_llm(config, default_llm)
+
+        registrations = {
+            call.args[0]: call.args[1]
+            for call in default_llm.register_function.call_args_list
+        }
+        result_callback = AsyncMock()
+        params = SimpleNamespace(
+            arguments={"rounds": 1}, result_callback=result_callback
+        )
+        await registrations["play_peekaboo"](params)
+
+        self.reachy.queue_peekaboo_hide.assert_called_once()
+        self.reachy.queue_peekaboo_pop.assert_called_once()
+        self.reachy.queue_peekaboo_neutral.assert_called_once()
+        self.assertEqual(
+            result_callback.await_args.args[0]["status"], "completed"
+        )
+        frames = [
+            call.args[0] for call in default_llm.push_frame.await_args_list
+        ]
+        self.assertEqual(len(frames), 2)
+        self.assertIsInstance(frames[0], TTSExpressionFrame)
+        self.assertIn(frames[0].emotion, {"happy", "surprised"})
+        self.assertEqual(frames[0].level, 1)
+        self.assertIsInstance(frames[1], TTSSpeakFrame)
+        self.assertTrue(frames[1].text)
+        self.assertFalse(frames[1].append_to_context)
 
     async def test_default_openai_llm_advertises_background_web_search(self):
         self.config.llm.provider = "openai"

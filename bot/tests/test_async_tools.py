@@ -23,6 +23,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 
 from tools.async_tools import (
+    ROBOT_MOTION_TOOLS_INSTRUCTION,
     NaturalPauseResultInjector,
     build_async_tools_schema,
     register_async_tools,
@@ -570,7 +571,12 @@ class VolumeToolTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             controller.adjust("up"),
-            {"status": "ok", "action": "up", "volume_percent": 100},
+            {"status": "ok", "action": "up", "volume_percent": 110},
+        )
+        state["volume"] = 140
+        self.assertEqual(
+            controller.adjust("up"),
+            {"status": "ok", "action": "up", "volume_percent": 150},
         )
         state["volume"] = 15
         self.assertEqual(
@@ -582,8 +588,8 @@ class VolumeToolTests(unittest.IsolatedAsyncioTestCase):
             {"status": "ok", "action": "set", "volume_percent": 10},
         )
         self.assertEqual(
-            controller.adjust("set", level=150),
-            {"status": "ok", "action": "set", "volume_percent": 100},
+            controller.adjust("set", level=200),
+            {"status": "ok", "action": "set", "volume_percent": 150},
         )
         self.assertEqual(
             commands,
@@ -591,14 +597,17 @@ class VolumeToolTests(unittest.IsolatedAsyncioTestCase):
                 ["pactl", "get-sink-volume", "test-sink"],
                 ["pactl", "get-sink-volume", "test-sink"],
                 ["pactl", "set-sink-mute", "test-sink", "0"],
-                ["pactl", "set-sink-volume", "test-sink", "100%"],
+                ["pactl", "set-sink-volume", "test-sink", "110%"],
+                ["pactl", "get-sink-volume", "test-sink"],
+                ["pactl", "set-sink-mute", "test-sink", "0"],
+                ["pactl", "set-sink-volume", "test-sink", "150%"],
                 ["pactl", "get-sink-volume", "test-sink"],
                 ["pactl", "set-sink-mute", "test-sink", "0"],
                 ["pactl", "set-sink-volume", "test-sink", "10%"],
                 ["pactl", "set-sink-mute", "test-sink", "0"],
                 ["pactl", "set-sink-volume", "test-sink", "10%"],
                 ["pactl", "set-sink-mute", "test-sink", "0"],
-                ["pactl", "set-sink-volume", "test-sink", "100%"],
+                ["pactl", "set-sink-volume", "test-sink", "150%"],
             ],
         )
 
@@ -635,6 +644,87 @@ class VolumeToolTests(unittest.IsolatedAsyncioTestCase):
             callback.await_args.args[0],
             {"status": "ok", "volume_percent": 60},
         )
+
+
+class MotionToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_schema_includes_motion_tools_only_when_requested(self) -> None:
+        default_names = {
+            tool.name for tool in build_async_tools_schema().standard_tools
+        }
+        self.assertNotIn("do_dance", default_names)
+        self.assertNotIn("play_emotion", default_names)
+        self.assertNotIn("play_peekaboo", default_names)
+
+        schema = build_async_tools_schema(include_motion=True)
+        motion = {
+            tool.name: tool
+            for tool in schema.standard_tools
+            if tool.name in {"do_dance", "play_emotion", "play_peekaboo"}
+        }
+        self.assertEqual(set(motion), {"do_dance", "play_emotion", "play_peekaboo"})
+        self.assertEqual(motion["do_dance"].required, [])
+        self.assertIn("random", motion["do_dance"].properties["dance_name"]["description"])
+        self.assertEqual(motion["play_emotion"].required, ["emotion_name"])
+        self.assertEqual(
+            motion["play_peekaboo"].properties["rounds"]["type"], "integer"
+        )
+        self.assertEqual(motion["play_peekaboo"].required, [])
+        self.assertIn("never claim", ROBOT_MOTION_TOOLS_INSTRUCTION.lower())
+
+    async def test_motion_registrations_and_handlers(self) -> None:
+        dance_calls = []
+        emotion_calls = []
+        peekaboo_calls = []
+
+        def dance_handler(*, dance_name):
+            dance_calls.append(dance_name)
+            return {"status": "ok", "dance": dance_name}
+
+        async def emotion_handler(*, emotion_name):
+            emotion_calls.append(emotion_name)
+            return {"status": "ok", "emotion": emotion_name}
+
+        async def peekaboo_handler(*, rounds):
+            peekaboo_calls.append(rounds)
+            return {"status": "completed", "rounds": rounds}
+
+        llm = FakeLLM()
+        register_async_tools(
+            llm,
+            object(),
+            dance_handler=dance_handler,
+            emotion_handler=emotion_handler,
+            peekaboo_handler=peekaboo_handler,
+        )
+        self.assertFalse(llm.registrations["do_dance"]["cancel_on_interruption"])
+        self.assertFalse(llm.registrations["play_emotion"]["cancel_on_interruption"])
+        self.assertTrue(llm.registrations["play_peekaboo"]["cancel_on_interruption"])
+
+        async def invoke(name, arguments):
+            callback = AsyncMock()
+            params = SimpleNamespace(arguments=arguments, result_callback=callback)
+            await llm.registrations[name]["handler"](params)
+            return callback.await_args.args[0]
+
+        self.assertEqual(
+            await invoke("do_dance", {"dance_name": "jackson_square"}),
+            {"status": "ok", "dance": "jackson_square"},
+        )
+        self.assertEqual(
+            await invoke("play_emotion", {"emotion_name": "happy"}),
+            {"status": "ok", "emotion": "happy"},
+        )
+        self.assertEqual(
+            await invoke("play_peekaboo", {"rounds": 4}),
+            {"status": "completed", "rounds": 4},
+        )
+        self.assertEqual(dance_calls, ["jackson_square"])
+        self.assertEqual(emotion_calls, ["happy"])
+        self.assertEqual(peekaboo_calls, [4])
+
+        missing = await invoke("play_emotion", {})
+        self.assertEqual(missing["status"], "error")
+        self.assertEqual(emotion_calls, ["happy"])
 
 
 class SleepToolTests(unittest.IsolatedAsyncioTestCase):

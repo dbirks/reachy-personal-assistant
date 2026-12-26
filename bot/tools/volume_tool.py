@@ -12,7 +12,7 @@ except ImportError:  # Support running with the bot directory on PYTHONPATH.
     from services.pipewire_media import discover_reachy_pipewire_nodes
 
 MIN_VOLUME_PCT = 10
-MAX_VOLUME_PCT = 100
+MAX_VOLUME_PCT = 150
 DEFAULT_STEP_PCT = 15
 
 
