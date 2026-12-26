@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import math
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 from pipecat.frames.frames import (
@@ -259,6 +262,55 @@ class TestReachyDoAProvider(unittest.TestCase):
         provider = ReachyDoAProvider(doa_reader=reader)
         self.assertEqual(provider.current_doa(), DoAReading())
         reader.close.assert_called_once_with()
+
+    def test_reachy_doa_provider_holds_recent_speech_for_stt_lag(self):
+        clock = FakeClock()
+        clock.now = 10.0
+        reader = Mock()
+        reader.get_DoA.side_effect = lambda: (
+            math.pi / 2,
+            clock.now < 10.5,
+        )
+        provider = ReachyDoAProvider(doa_reader=reader, clock=clock)
+
+        self.assertTrue(provider.current_doa().speech_detected)
+        clock.now = 10.8
+        self.assertFalse(provider.current_doa().speech_detected)
+        held = provider.recent_speech_doa()
+        self.assertTrue(held.speech_detected)
+        self.assertTrue(held.is_frontal)
+        self.assertEqual(held.timestamp, 10.0)
+
+        clock.now = 13.0
+        expired = provider.recent_speech_doa()
+        self.assertFalse(expired.speech_detected)
+
+    def test_reachy_doa_provider_serializes_concurrent_reads(self):
+        reader = Mock()
+        guard = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def get_doa():
+            nonlocal active, max_active
+            with guard:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.002)
+            with guard:
+                active -= 1
+            return math.pi / 2, True
+
+        reader.get_DoA.side_effect = get_doa
+        provider = ReachyDoAProvider(doa_reader=reader, clock=lambda: 123.0)
+        self.assertIsNotNone(provider._lock)
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            readings = list(
+                executor.map(lambda _: provider.current_doa(), range(8))
+            )
+        self.assertTrue(all(reading.speech_detected for reading in readings))
+        self.assertEqual(max_active, 1)
+        self.assertEqual(reader.get_DoA.call_count, 8)
 
 
 if __name__ == "__main__":
