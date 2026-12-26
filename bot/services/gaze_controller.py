@@ -81,7 +81,8 @@ def _slew(current: float, goal: float, max_delta: float) -> float:
 class EmbodiedGazeController:
     """Fuses DoA + face observations into smooth, clamped gaze targets.
 
-    Mode priority: ``face_lock`` > ``thinking_avert`` > ``doa_glance`` >
+    Mode priority: ``face_lock`` (with ``thinking_avert`` glances layered
+    gently over an active face lock) > ``thinking_avert`` > ``doa_glance`` >
     ``room_scan`` > ``idle``.  All state updates are guarded by a re-entrant
     lock so the controller may be fed from an audio/DoA thread while ``step``
     runs on the 50 Hz movement loop.
@@ -110,6 +111,9 @@ class EmbodiedGazeController:
         self._last_face_t: float | None = None
         self._face_x = 0.0
         self._face_y = 0.0
+        # Latched visual steering targets (updated once per camera tick).
+        self._face_world_yaw = 0.0
+        self._face_pitch = 0.0
         self._looking_at_robot = False
         self._thinking = False
         # Room-scan state.
@@ -169,17 +173,38 @@ class EmbodiedGazeController:
         """Record a normalized face detection (``x``/``y`` in ``[-1, 1]``).
 
         While detections stay fresh the controller switches to ``face_lock``
-        and steers toward the face outside ``face_deadband``.
+        and steers toward the face outside ``face_deadband``.  The steering
+        target is latched ONCE per observation: the camera is head-mounted, so
+        the correction is relative to the current head+body pose, and folding
+        it into the 50 Hz movement tick instead would wind up between the
+        ~3 Hz camera observations.
         """
-        try:
-            xf, yf = float(x), float(y)
-        except (TypeError, ValueError):
-            xf = yf = 0.0
+        xf = _clamp(_finite(x, 0.0), -1.0, 1.0)
+        yf = _clamp(_finite(y, 0.0), -1.0, 1.0)
         with self._lock:
             if detected:
-                self._face_x = xf if math.isfinite(xf) else 0.0
-                self._face_y = yf if math.isfinite(yf) else 0.0
+                self._face_x = xf
+                self._face_y = yf
                 self._last_face_t = self._clock()
+                cfg = self._cfg
+                if abs(xf) > cfg.face_deadband:
+                    # Camera x > 0 means the face is on the RIGHT in the image;
+                    # Reachy +yaw turns LEFT, so steer with a MINUS sign toward
+                    # the user (face left -> +yaw, face right -> -yaw).
+                    limit = cfg.max_body_yaw_rad + cfg.max_head_yaw_rad
+                    self._face_world_yaw = _clamp(
+                        (self._body_yaw + self._head_yaw) - cfg.face_gain_yaw * xf,
+                        -limit,
+                        limit,
+                    )
+                if abs(yf) > cfg.face_deadband:
+                    # Camera y > 0 means the face is LOWER in the image; the
+                    # positive pitch tilts the head DOWN toward the user.
+                    self._face_pitch = _clamp(
+                        self._head_pitch + cfg.face_gain_pitch * yf,
+                        -cfg.max_head_pitch_rad,
+                        cfg.max_head_pitch_rad,
+                    )
             self._looking_at_robot = bool(looking_at_robot) and detected
 
     def set_thinking(self, thinking: bool) -> None:
@@ -206,6 +231,8 @@ class EmbodiedGazeController:
             self._last_face_t = None
             self._face_x = 0.0
             self._face_y = 0.0
+            self._face_world_yaw = 0.0
+            self._face_pitch = 0.0
             self._looking_at_robot = False
             self._thinking = False
             self._scanning = False
@@ -235,17 +262,23 @@ class EmbodiedGazeController:
             and (now - self._last_doa_t) <= cfg.doa_hold_secs
         )
         if face_active:
-            # Deadband shaped face offset: slight bbox jitter produces no drift.
-            x = self._face_x if abs(self._face_x) > cfg.face_deadband else 0.0
-            y = self._face_y if abs(self._face_y) > cfg.face_deadband else 0.0
-            mode: GazeMode = "face_lock"
-            world = self._body_yaw + cfg.face_gain_yaw * x
-            pitch = cfg.face_gain_pitch * y
+            # The latched target already has the deadband shaping applied (once
+            # per camera tick), so bbox jitter produces no drift here.
+            if self._thinking:
+                # Layer a gentle up-and-aside glance over the face lock instead
+                # of hiding thinking behavior whenever the user is in view.
+                mode = "thinking_avert"
+                world = self._face_world_yaw + cfg.thinking_avert_yaw_rad
+                pitch = self._face_pitch - abs(cfg.thinking_avert_pitch_rad)
+            else:
+                mode: GazeMode = "face_lock"
+                world = self._face_world_yaw
+                pitch = self._face_pitch
         elif self._thinking:
             mode = "thinking_avert"
             base = self._doa_world_yaw if doa_active else 0.0
             world = base + cfg.thinking_avert_yaw_rad
-            pitch = cfg.thinking_avert_pitch_rad
+            pitch = -abs(cfg.thinking_avert_pitch_rad)
         elif doa_active:
             mode = "doa_glance"
             world = self._doa_world_yaw

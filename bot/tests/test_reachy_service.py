@@ -277,7 +277,9 @@ class MovementManagerTests(unittest.TestCase):
         self.assertNotEqual(manager.state.face_tracking_offsets[4:], (0.0, 0.0))
         self.assertEqual(antennas, (0.0, 0.0))
         self.assertEqual(body_yaw, manager.state.gaze_body_yaw)
-        self.assertGreater(body_yaw, 0.0)
+        # Face on the RIGHT (x=1.0) steers the body RIGHT: Reachy -yaw turns
+        # right, so the swiveled body yaw is negative (toward the user).
+        self.assertLess(body_yaw, 0.0)
 
     def test_speaking_suppresses_doa_gaze_updates(self):
         controller = Mock()

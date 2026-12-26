@@ -211,23 +211,63 @@ class TestFaceLockAndDeadband(unittest.TestCase):
             prev = t
         last = run_ticks(ctrl, clock, 1)[-1]
         # Offset 0.45*0.5 = 0.225 rad is inside the body deadzone: head only.
-        self.assertAlmostEqual(last.head_yaw_rad, cfg.face_gain_yaw * 0.5, places=6)
+        # Face on the RIGHT (x > 0) steers RIGHT: Reachy -yaw turns right.
+        self.assertLess(last.head_yaw_rad, 0.0)
+        self.assertAlmostEqual(last.head_yaw_rad, -cfg.face_gain_yaw * 0.5, places=6)
         self.assertEqual(last.body_yaw_rad, 0.0)
         self.assertEqual(last.mode, "face_lock")
+
+    def test_face_right_steers_right_toward_user(self) -> None:
+        clock = FakeClock()
+        ctrl = EmbodiedGazeController(clock=clock)
+        ctrl.observe_face(0.8, 0.0, detected=True)  # face on the RIGHT
+        t = run_ticks(ctrl, clock, 10)[-1]  # 0.2 s in: head leads toward it
+        self.assertEqual(t.mode, "face_lock")
+        # Reachy -yaw turns RIGHT: steering toward the user is negative.
+        self.assertLess(t.head_yaw_rad, 0.0)
+        self.assertLess(t.body_yaw_rad, 0.0)
+
+    def test_face_left_steers_left_toward_user(self) -> None:
+        clock = FakeClock()
+        ctrl = EmbodiedGazeController(clock=clock)
+        ctrl.observe_face(-0.8, 0.0, detected=True)  # face on the LEFT
+        t = run_ticks(ctrl, clock, 10)[-1]
+        self.assertEqual(t.mode, "face_lock")
+        # Reachy +yaw turns LEFT: steering toward the user is positive.
+        self.assertGreater(t.head_yaw_rad, 0.0)
+        self.assertGreater(t.body_yaw_rad, 0.0)
+
+    def test_face_low_tilts_head_down_toward_user(self) -> None:
+        clock = FakeClock()
+        ctrl = EmbodiedGazeController(clock=clock)
+        cfg = ctrl._cfg
+        ctrl.observe_face(0.0, 0.9, detected=True)  # face LOWER in frame
+        t = run_ticks(ctrl, clock, 30)[-1]
+        # Positive pitch tilts the head DOWN toward the user.
+        self.assertGreater(t.head_pitch_rad, 0.0)
+        self.assertLessEqual(t.head_pitch_rad, cfg.max_head_pitch_rad + EPS)
 
     def test_wide_face_offset_engages_body_follow(self) -> None:
         clock = FakeClock()
         ctrl = EmbodiedGazeController(clock=clock)
+        cfg = ctrl._cfg
         # gain*1.0 = 0.45 rad offset > 0.35 deadzone: base swivels toward it.
+        # Face on the RIGHT -> negative (rightward) world yaw.
+        ctrl.observe_face(1.0, 0.0, detected=True)
         targets = []
-        for _ in range(200):
+        for i in range(200):
             clock.advance(DT)
-            ctrl.observe_face(1.0, 0.0, detected=True)
+            if i % 15 == 0:
+                # Keepalive inside the deadband: keeps the face fresh without
+                # re-latching the target (no windup between camera ticks).
+                ctrl.observe_face(0.02, 0.0, detected=True)
             targets.append(ctrl.step(DT))
         last = targets[-1]
         self.assertEqual(last.mode, "face_lock")
-        self.assertGreater(last.body_yaw_rad, 0.5)
-        self.assertAlmostEqual(last.head_yaw_rad, 0.45, places=2)
+        self.assertLess(last.body_yaw_rad, -0.4)
+        self.assertGreaterEqual(last.body_yaw_rad, -cfg.max_body_yaw_rad - EPS)
+        # Base caught up to the latched target and the neck unwound to center.
+        self.assertAlmostEqual(last.head_yaw_rad, 0.0, places=2)
 
 
 class TestThinkingGazeAversion(unittest.TestCase):
@@ -240,8 +280,9 @@ class TestThinkingGazeAversion(unittest.TestCase):
         last = targets[-1]
         self.assertEqual(last.mode, "thinking_avert")
         self.assertAlmostEqual(last.head_yaw_rad, cfg.thinking_avert_yaw_rad, places=6)
+        # Averting glances tilt gently UP (negative pitch), never down.
         self.assertAlmostEqual(
-            last.head_pitch_rad, cfg.thinking_avert_pitch_rad, places=6
+            last.head_pitch_rad, -cfg.thinking_avert_pitch_rad, places=6
         )
         self.assertEqual(last.body_yaw_rad, 0.0)  # subtle: base never swivels
         ctrl.set_thinking(False)
@@ -249,6 +290,52 @@ class TestThinkingGazeAversion(unittest.TestCase):
         self.assertAlmostEqual(last.head_yaw_rad, 0.0, places=6)
         self.assertAlmostEqual(last.head_pitch_rad, 0.0, places=6)
         self.assertEqual(last.mode, "idle")
+
+
+class TestThinkingLayersOverFaceLock(unittest.TestCase):
+    """Thinking glances must NOT be masked by an actively tracked face."""
+
+    @staticmethod
+    def _keep_face_fresh(
+        ctrl: EmbodiedGazeController, clock: FakeClock, n: int
+    ) -> list[GazeTargets]:
+        """Run ``n`` ticks with ~3 Hz keepalives inside the face deadband."""
+        out: list[GazeTargets] = []
+        for i in range(n):
+            clock.advance(DT)
+            if i % 15 == 0:
+                ctrl.observe_face(0.02, 0.02, detected=True)  # deadband: no drift
+            out.append(ctrl.step(DT))
+        return out
+
+    def test_thinking_glance_over_active_face_then_smooth_return(self) -> None:
+        clock = FakeClock()
+        ctrl = EmbodiedGazeController(clock=clock)
+        # Face on the LEFT -> latched world yaw is positive (turned left).
+        ctrl.observe_face(-0.5, 0.0, detected=True)
+        settled = self._keep_face_fresh(ctrl, clock, 40)[-1]
+        self.assertEqual(settled.mode, "face_lock")
+        self.assertGreater(settled.head_yaw_rad, 0.1)
+
+        # Thinking ON while the face is still tracked: gentle glance aside,
+        # never suppressed by face_active.
+        ctrl.set_thinking(True)
+        glanced = self._keep_face_fresh(ctrl, clock, 40)[-1]
+        self.assertEqual(glanced.mode, "thinking_avert")
+        self.assertLess(glanced.head_pitch_rad, 0.0)  # gently UP, not down
+        self.assertGreater(
+            glanced.head_yaw_rad + glanced.body_yaw_rad,
+            settled.head_yaw_rad + settled.body_yaw_rad + 0.1,
+        )
+
+        # Thinking OFF: smoothly returns to locking the user's face.
+        ctrl.set_thinking(False)
+        back = self._keep_face_fresh(ctrl, clock, 120)[-1]
+        self.assertEqual(back.mode, "face_lock")
+        self.assertAlmostEqual(
+            back.head_yaw_rad + back.body_yaw_rad, 0.45 * 0.5, places=2
+        )
+        self.assertLess(abs(back.head_pitch_rad), 0.02)
 
 
 class TestRoomScan(unittest.TestCase):
@@ -276,7 +363,7 @@ class TestRoomScan(unittest.TestCase):
         self.assertEqual(t.mode, "face_lock")
         last = run_ticks(ctrl, clock, 30)[-1]  # let the nudge settle
         self.assertEqual(last.mode, "face_lock")
-        self.assertAlmostEqual(last.head_yaw_rad, 0.45 * 0.3, places=6)
+        self.assertAlmostEqual(last.head_yaw_rad, -0.45 * 0.3, places=6)
 
 
 if __name__ == "__main__":
