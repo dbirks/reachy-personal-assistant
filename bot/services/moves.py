@@ -831,10 +831,18 @@ class MovementManager:
                 try:
                     doa = self._doa_provider.current_doa()
                     if doa is not None:
-                        bearing = math.pi / 2.0 - float(doa.angle_rad)
-                        self._gaze_controller.observe_doa(
-                            bearing, speech_detected=bool(doa.speech_detected)
-                        )
+                        # DoAReading exposes ``angle_radians`` (None between
+                        # utterances); the legacy ``angle_rad`` alias is still
+                        # accepted. A missing angle is normal and silent.
+                        angle = getattr(doa, "angle_radians", None)
+                        if angle is None:
+                            angle = getattr(doa, "angle_rad", None)
+                        if angle is not None:
+                            bearing = math.pi / 2.0 - float(angle)
+                            self._gaze_controller.observe_doa(
+                                bearing,
+                                speech_detected=bool(getattr(doa, "speech_detected", False)),
+                            )
                 except Exception as exc:
                     logger.warning("Could not read Reachy direction-of-arrival gaze: %s", exc)
 

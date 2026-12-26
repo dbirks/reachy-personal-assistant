@@ -19,6 +19,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection
 from reachy_mini.utils import create_head_pose
 
+from attention.doa_source import DoAReading
 from services.gaze_controller import EmbodiedGazeController
 from services.moves import (
     ANTENNA_DEADBAND_RAD,
@@ -301,6 +302,40 @@ class MovementManagerTests(unittest.TestCase):
         controller.observe_doa.assert_called_once()
         bearing = controller.observe_doa.call_args.args[0]
         self.assertAlmostEqual(bearing, np.pi / 2.0 - 0.25)
+
+    def test_real_doa_reading_feeds_gaze_controller_without_warnings(self):
+        # Regression: DoAReading exposes ``angle_radians`` (not ``angle_rad``).
+        # The DoA gaze path must stay completely silent when no angle is
+        # present (normal between utterances) and must feed the real
+        # EmbodiedGazeController when speech arrives.
+        controller = EmbodiedGazeController(clock=lambda: 1.0)
+        provider = Mock()
+        provider.current_doa.return_value = DoAReading(
+            angle_radians=None, speech_detected=False
+        )
+        manager = MovementManager(
+            Mock(), gaze_controller=controller, doa_provider=provider
+        )
+
+        with patch("services.moves.logger") as mock_logger:
+            # Silence (no angle): neutral offsets, zero log output.
+            manager._update_face_tracking(10.0)
+            provider.current_doa.assert_called_once()
+            mock_logger.warning.assert_not_called()
+            mock_logger.error.assert_not_called()
+            self.assertEqual(manager.state.face_tracking_offsets, (0.0,) * 6)
+            self.assertEqual(manager.state.gaze_body_yaw, 0.0)
+
+            # Speech at 0.6 rad: bearing pi/2 - 0.6 drives the neck toward it.
+            provider.current_doa.return_value = DoAReading(
+                angle_radians=0.6, speech_detected=True
+            )
+            manager._update_face_tracking(10.2)
+            mock_logger.warning.assert_not_called()
+            mock_logger.error.assert_not_called()
+            self.assertAlmostEqual(controller._doa_world_yaw, np.pi / 2.0 - 0.6)
+            self.assertEqual(controller._last_doa_t, 1.0)
+            self.assertGreater(manager.state.face_tracking_offsets[5], 0.0)
 
 
 class ReachyServiceTests(unittest.TestCase):
