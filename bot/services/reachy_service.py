@@ -18,8 +18,9 @@ import numpy as np
 from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
 
-from .dance_emotion_moves import GotoQueueMove
-from .moves import MovementManager
+from . import motion_library
+from .dance_emotion_moves import DanceQueueMove, GotoQueueMove
+from .moves import MovementManager, REST_ANTENNAS
 from .wobbler import HeadWobbler
 
 logger = logging.getLogger(__name__)
@@ -232,6 +233,158 @@ class ReachyService:
             except Exception as exc:
                 logger.warning("Could not update Reachy sleep state: %s", exc)
         self._record("sleep", sleeping=self._sleeping)
+
+    def play_dance(self, dance_name: str | None = None) -> dict[str, Any]:
+        """Play an installed dance, or report a safe mock/hardware error."""
+        if self._sleeping:
+            return {"status": "error", "error": "Reachy is sleeping."}
+        try:
+            resolved = motion_library.resolve_dance_name(dance_name)
+        except Exception as exc:
+            logger.debug("Could not resolve Reachy dance: %s", exc)
+            resolved = None
+        if resolved is None:
+            return {
+                "status": "error",
+                "error": "Unknown or unavailable dance.",
+                "available_dances": motion_library.list_available_dances(),
+            }
+        if self.mode == "mock":
+            self._record("dance", name=resolved)
+            return {"status": "ok", "dance": resolved, "duration_s": 3.0}
+        if self.motion_manager is None:
+            return {"status": "error", "error": "Reachy is not connected."}
+        try:
+            move = DanceQueueMove(resolved)
+            self.motion_manager.queue_move(move)
+            self.motion_manager.set_moving_state(move.duration)
+        except Exception as exc:
+            logger.warning("Reachy dance failed: %s", exc)
+            return {"status": "error", "error": "Could not play dance."}
+        self._record("dance", name=resolved)
+        return {
+            "status": "ok",
+            "dance": resolved,
+            "duration_s": round(float(move.duration), 2),
+        }
+
+    def play_emotion(self, emotion_name: str) -> dict[str, Any]:
+        """Play a recorded emotion when its official dataset is available."""
+        if self._sleeping:
+            return {"status": "error", "error": "Reachy is sleeping."}
+        try:
+            built = motion_library.build_emotion_move(emotion_name)
+        except Exception as exc:
+            logger.debug("Could not resolve Reachy emotion: %s", exc)
+            built = None
+        if built is None:
+            return {"status": "error", "error": "Emotion is unavailable."}
+        resolved, move = built
+        try:
+            duration = float(move.duration)
+        except Exception as exc:
+            logger.debug("Invalid Reachy emotion duration: %s", exc)
+            return {"status": "error", "error": "Emotion is unavailable."}
+        if self.mode == "mock":
+            self._record("emotion", name=resolved)
+            return {
+                "status": "ok",
+                "emotion": resolved,
+                "duration_s": round(duration, 2),
+            }
+        if self.motion_manager is None:
+            return {"status": "error", "error": "Reachy is not connected."}
+        try:
+            self.motion_manager.queue_move(move)
+            self.motion_manager.set_moving_state(move.duration)
+        except Exception as exc:
+            logger.warning("Reachy emotion failed: %s", exc)
+            return {"status": "error", "error": "Could not play emotion."}
+        self._record("emotion", name=resolved)
+        return {
+            "status": "ok",
+            "emotion": resolved,
+            "duration_s": round(duration, 2),
+        }
+
+    def _current_pose_for_motion(self) -> tuple[Any, tuple[float, float], float]:
+        """Read a current pose without requiring a particular robot backend."""
+        pose = getattr(getattr(self.motion_manager, "state", None), "last_primary_pose", None)
+        body_yaw = 0.0
+        if pose is not None:
+            try:
+                body_yaw = float(pose[2])
+            except (TypeError, ValueError):
+                pass
+        if self.robot is not None:
+            try:
+                head = self.robot.get_current_head_pose()
+                _, antennas = self.robot.get_current_joint_positions()
+                return head, (float(antennas[0]), float(antennas[1])), body_yaw
+            except Exception as exc:
+                logger.debug("Could not read Reachy current pose: %s", exc)
+        if pose is not None:
+            try:
+                return pose[0], (float(pose[1][0]), float(pose[1][1])), float(pose[2])
+            except (IndexError, KeyError, TypeError, ValueError):
+                logger.debug("Reachy motion state has an invalid pose; using neutral")
+        return create_head_pose(0, 0, 0, 0, 0, 0, degrees=True), REST_ANTENNAS, 0.0
+
+    def _queue_peekaboo(
+        self,
+        event: str,
+        builder: Callable[..., GotoQueueMove],
+        **details: Any,
+    ) -> bool:
+        """Queue one bounded peekaboo builder in mock or hardware mode."""
+        if self._sleeping:
+            return False
+        if self.mode == "mock":
+            self._record(event, **details)
+            return True
+        if self.motion_manager is None:
+            return False
+        try:
+            start_head, start_antennas, start_body_yaw = self._current_pose_for_motion()
+            move = builder(start_head, start_antennas, start_body_yaw, **details)
+            self.motion_manager.queue_move(move)
+            self.motion_manager.set_moving_state(details.get("duration", move.duration))
+        except Exception as exc:
+            logger.warning("Reachy %s failed: %s", event, exc)
+            return False
+        self._record(event, **details)
+        return True
+
+    def queue_peekaboo_hide(
+        self, *, yaw_deg: float = 0.0, duration: float = 0.55
+    ) -> bool:
+        """Queue the bounded peekaboo hide pose."""
+        return self._queue_peekaboo(
+            "peekaboo_hide",
+            motion_library.build_peekaboo_hide_move,
+            yaw_deg=yaw_deg,
+            duration=duration,
+        )
+
+    def queue_peekaboo_pop(
+        self, *, yaw_deg: float = 0.0, roll_deg: float = 0.0, duration: float = 0.35
+    ) -> bool:
+        """Queue the bounded peekaboo pop pose."""
+        return self._queue_peekaboo(
+            "peekaboo_pop",
+            motion_library.build_peekaboo_pop_move,
+            yaw_deg=yaw_deg,
+            roll_deg=roll_deg,
+            duration=duration,
+        )
+
+    def queue_peekaboo_neutral(self, *, duration: float = 0.5) -> bool:
+        """Queue a smooth return to neutral after peekaboo."""
+        return self._queue_peekaboo(
+            "peekaboo_neutral",
+            motion_library.build_peekaboo_neutral_move,
+            duration=duration,
+        )
 
     def set_thinking(self, thinking: bool) -> None:
         """Record and forward the thinking state for gentle gaze aversion."""

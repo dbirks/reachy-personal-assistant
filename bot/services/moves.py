@@ -56,10 +56,18 @@ from reachy_mini.utils.interpolation import (
     linear_pose_interpolation,
 )
 
+from . import motion_library
 from .dance_emotion_moves import GotoQueueMove
 
 
 logger = logging.getLogger(__name__)
+
+
+def build_emotion_move(name: str, *, recorded_moves: Any = None):
+    """Indirectly expose the loader so sleep transitions remain easy to test."""
+    if recorded_moves is None:
+        return motion_library.build_emotion_move(name)
+    return motion_library.build_emotion_move(name, recorded_moves=recorded_moves)
 
 # Configuration constants
 CONTROL_LOOP_FREQUENCY_HZ = 50.0  # Hz - Match the Reachy Mini servo control loop
@@ -214,6 +222,22 @@ def clone_full_body_pose(pose: FullBodyPose) -> FullBodyPose:
     """Create a deep copy of a full body pose tuple."""
     head, antennas, body_yaw = pose
     return (head.copy(), (float(antennas[0]), float(antennas[1])), float(body_yaw))
+
+
+def _pose_after_move(move: Move, fallback: FullBodyPose) -> FullBodyPose:
+    """Sample a move just before its end so the next move can start smoothly."""
+    try:
+        duration = float(move.duration)
+        if not math.isfinite(duration) or duration <= 0:
+            return fallback
+        head, antennas, body_yaw = move.evaluate(max(0.0, duration - 0.001))
+        if head is None or antennas is None or body_yaw is None:
+            return fallback
+        return clone_full_body_pose(
+            (head, (float(antennas[0]), float(antennas[1])), float(body_yaw))
+        )
+    except Exception:
+        return fallback
 
 
 @dataclass
@@ -445,6 +469,13 @@ class MovementManager:
             self._last_gaze_step_ts = None
 
             if not was_sleeping:
+                try:
+                    sleep_emotion = build_emotion_move("sleep1")
+                    sleep_emotion_move = sleep_emotion[1] if sleep_emotion else None
+                except Exception as exc:
+                    logger.debug("Official sleep motion unavailable: %s", exc)
+                    sleep_emotion_move = None
+
                 primary = self.state.last_primary_pose
                 if primary is None:
                     primary = (
@@ -452,6 +483,8 @@ class MovementManager:
                         REST_ANTENNAS,
                         0.0,
                     )
+                if sleep_emotion_move is not None:
+                    primary = _pose_after_move(sleep_emotion_move, primary)
                 start_head, start_antennas, start_body_yaw = clone_full_body_pose(primary)
                 sleep_move = GotoQueueMove(
                     target_head_pose=create_head_pose(
@@ -471,11 +504,21 @@ class MovementManager:
                     start_body_yaw=start_body_yaw,
                     duration=1.0,
                 )
-                # Replace any active/queued motion with one bounded sleep move.
+                # Replace active motion, then play the official recording before
+                # the bounded tucked pose.  The fallback remains a single move.
                 self.clear_move_queue()
+                if sleep_emotion_move is not None:
+                    self.queue_move(sleep_emotion_move)
                 self.queue_move(sleep_move)
                 self.state.update_activity()
         else:
+            if was_sleeping:
+                try:
+                    wake_emotion = build_emotion_move("wake-mini-up")
+                    if wake_emotion:
+                        self.queue_move(wake_emotion[1])
+                except Exception as exc:
+                    logger.debug("Official wake motion unavailable: %s", exc)
             # Delay breathing briefly after waking, then resume neutral motion.
             self.state.update_activity()
 

@@ -20,6 +20,7 @@ from pipecat.processors.frame_processor import FrameDirection
 from reachy_mini.utils import create_head_pose
 
 from attention.doa_source import DoAReading
+from services.dance_emotion_moves import DanceQueueMove, GotoQueueMove
 from services.gaze_controller import EmbodiedGazeController
 from services.moves import (
     ANTENNA_DEADBAND_RAD,
@@ -246,7 +247,8 @@ class MovementManagerTests(unittest.TestCase):
         self.assertEqual(body_yaw, 0.0)
         self.assertEqual(head.shape, (4, 4))
 
-    def test_sleep_suppresses_tracking_and_breathing_until_wake(self):
+    @patch("services.moves.build_emotion_move", return_value=None)
+    def test_sleep_suppresses_tracking_and_breathing_until_wake(self, _mock_build):
         provider = Mock()
         provider.current_gaze.return_value = SimpleNamespace(
             x=1.0, y=0.5, face_detected=True, looking_at_robot=True
@@ -285,6 +287,55 @@ class MovementManagerTests(unittest.TestCase):
         self.assertEqual(SLEEP_ANTENNAS, (-0.45, 0.45))
         self.assertLess(SLEEP_ANTENNAS[0], -0.08)
         self.assertGreater(SLEEP_ANTENNAS[1], 0.08)
+
+    def test_sleep_and_wake_queue_official_recordings_in_order(self):
+        manager = MovementManager(Mock())
+        neutral = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
+        sleep_recording = GotoQueueMove(neutral, duration=0.2)
+        wake_recording = GotoQueueMove(neutral, duration=0.3)
+        manager.clear_move_queue = Mock()
+        manager.queue_move = Mock()
+        with patch(
+            "services.moves.build_emotion_move",
+            side_effect=[("sleep1", sleep_recording), ("wake-mini-up", wake_recording)],
+        ) as build:
+            manager.set_sleeping(True)
+            manager.set_sleeping(False)
+
+        self.assertEqual(build.call_args_list[0].args, ("sleep1",))
+        self.assertEqual(build.call_args_list[1].args, ("wake-mini-up",))
+        queued = [call.args[0] for call in manager.queue_move.call_args_list]
+        self.assertIs(queued[0], sleep_recording)
+        self.assertIsInstance(queued[1], GotoQueueMove)
+        self.assertIs(queued[2], wake_recording)
+        manager.clear_move_queue.assert_called_once_with()
+
+    def test_sleep_falls_back_when_recorded_motion_is_unavailable(self):
+        manager = MovementManager(Mock())
+        manager.clear_move_queue = Mock()
+        manager.queue_move = Mock()
+        with patch("services.moves.build_emotion_move", return_value=None):
+            manager.set_sleeping(True)
+            manager.set_sleeping(False)
+
+        self.assertEqual(manager.queue_move.call_count, 1)
+        fallback = manager.queue_move.call_args.args[0]
+        self.assertIsInstance(fallback, GotoQueueMove)
+        self.assertEqual(fallback.target_antennas, SLEEP_ANTENNAS)
+        self.assertEqual(fallback.duration, 1.0)
+        expected = create_head_pose(
+            z=-0.008, pitch=18.0, degrees=True, mm=False
+        )
+        np.testing.assert_allclose(fallback.target_head_pose, expected)
+
+    def test_sleep_loader_errors_are_non_fatal(self):
+        manager = MovementManager(Mock())
+        manager.clear_move_queue = Mock()
+        manager.queue_move = Mock()
+        with patch("services.moves.build_emotion_move", side_effect=RuntimeError("offline")):
+            manager.set_sleeping(True)
+            manager.set_sleeping(False)
+        self.assertEqual(manager.queue_move.call_count, 1)
 
     def test_antenna_deadband_suppresses_micro_deltas(self):
         robot = Mock()
@@ -458,6 +509,96 @@ class ReachyServiceTests(unittest.TestCase):
         self.assertFalse(service.get_status()["sleeping"])
         self.assertEqual(service.motion_manager.sleeping, [True, False])
         self.assertEqual(service.events[-1], ("sleep", {"sleeping": False}))
+
+    def test_mock_dance_emotion_and_peekaboo_are_safe(self):
+        service = ReachyService(mode="mock")
+        emotion_move = SimpleNamespace(duration=1.234)
+        with (
+            patch(
+                "services.reachy_service.motion_library.resolve_dance_name",
+                return_value="groovy_sway_and_roll",
+            ),
+            patch(
+                "services.reachy_service.motion_library.build_emotion_move",
+                return_value=("cheerful1", emotion_move),
+            ),
+        ):
+            dance = service.play_dance("groovy-sway-and-roll")
+            emotion = service.play_emotion("happy")
+        self.assertEqual(
+            dance,
+            {"status": "ok", "dance": "groovy_sway_and_roll", "duration_s": 3.0},
+        )
+        self.assertEqual(
+            emotion,
+            {"status": "ok", "emotion": "cheerful1", "duration_s": 1.23},
+        )
+        self.assertTrue(service.queue_peekaboo_hide(yaw_deg=90.0))
+        self.assertTrue(service.queue_peekaboo_pop(roll_deg=90.0))
+        self.assertTrue(service.queue_peekaboo_neutral())
+        self.assertEqual(
+            [event[0] for event in service.events],
+            ["dance", "emotion", "peekaboo_hide", "peekaboo_pop", "peekaboo_neutral"],
+        )
+
+    def test_motion_methods_reject_sleeping_and_invalid_dances(self):
+        service = ReachyService(mode="mock")
+        service.set_sleeping(True)
+        self.assertEqual(
+            service.play_dance(),
+            {"status": "error", "error": "Reachy is sleeping."},
+        )
+        self.assertEqual(
+            service.play_emotion("happy"),
+            {"status": "error", "error": "Reachy is sleeping."},
+        )
+        self.assertFalse(service.queue_peekaboo_hide())
+        self.assertFalse(service.queue_peekaboo_pop())
+        self.assertFalse(service.queue_peekaboo_neutral())
+
+        service.set_sleeping(False)
+        with (
+            patch(
+                "services.reachy_service.motion_library.resolve_dance_name",
+                return_value=None,
+            ),
+            patch(
+                "services.reachy_service.motion_library.list_available_dances",
+                return_value=["groovy_sway_and_roll"],
+            ),
+        ):
+            result = service.play_dance("not-a-dance")
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["available_dances"], ["groovy_sway_and_roll"])
+
+    def test_hardware_motion_methods_queue_moves_and_update_timing(self):
+        service = ReachyService(mode="robot")
+        service.robot = FakeRobot()
+        service.motion_manager = FakeMotionManager(service.robot)
+        neutral = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
+        emotion_move = GotoQueueMove(neutral, duration=1.234)
+        with (
+            patch(
+                "services.reachy_service.motion_library.resolve_dance_name",
+                return_value="groovy_sway_and_roll",
+            ),
+            patch(
+                "services.reachy_service.motion_library.build_emotion_move",
+                return_value=("cheerful1", emotion_move),
+            ),
+        ):
+            self.assertEqual(service.play_dance("groovy")["status"], "ok")
+            self.assertEqual(service.play_emotion("happy")["status"], "ok")
+        self.assertTrue(service.queue_peekaboo_hide(yaw_deg=20.0))
+        self.assertTrue(service.queue_peekaboo_pop(yaw_deg=-20.0, roll_deg=10.0))
+        self.assertTrue(service.queue_peekaboo_neutral())
+
+        moves = service.motion_manager.moves
+        self.assertEqual(len(moves), 5)
+        self.assertIsInstance(moves[0], DanceQueueMove)
+        self.assertIs(moves[1], emotion_move)
+        self.assertTrue(all(isinstance(move, GotoQueueMove) for move in moves[2:]))
+        self.assertEqual(service.motion_manager.moving_duration, 0.5)
 
     def test_backchannel_cooldown_and_speaking_suppression(self):
         service = ReachyService(mode="mock")
