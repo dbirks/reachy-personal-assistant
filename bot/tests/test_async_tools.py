@@ -336,6 +336,39 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             self.assertEqual(await async_web_search("offline", http_client=client), [])
 
+    async def test_requests_carry_honest_descriptive_user_agent(self) -> None:
+        captured: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append((str(request.url), request.headers.get("User-Agent", "")))
+            if "duckduckgo" in str(request.url):
+                # Return no results so the search falls through to Wikipedia.
+                return httpx.Response(200, text="")
+            return httpx.Response(
+                200,
+                json={"query": {"search": [{"title": "Example", "pageid": 1}]}},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            results = await async_web_search("example", http_client=client)
+
+        # Both DuckDuckGo and Wikipedia must have been contacted.
+        self.assertEqual({source for source in ("duckduckgo", "wikipedia")
+                          if any(source in url for url, _ in captured)},
+                         {"duckduckgo", "wikipedia"})
+        self.assertEqual(results[0].source, "Wikipedia")
+        # Every request must advertise an honest descriptive User-Agent.
+        self.assertTrue(captured)
+        for url, user_agent in captured:
+            self.assertTrue(
+                user_agent.startswith("ReachyPersonalAssistant/"),
+                f"missing descriptive User-Agent for {url}: {user_agent!r}",
+            )
+        # The constant is exported and matches the prefix we assert on.
+        from tools.web_search import DEFAULT_USER_AGENT
+
+        self.assertTrue(DEFAULT_USER_AGENT.startswith("ReachyPersonalAssistant/"))
+
 
 class FakeLLM:
     def __init__(self) -> None:

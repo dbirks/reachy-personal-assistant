@@ -14,6 +14,8 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_USER_AGENT = "ReachyPersonalAssistant/0.1 (https://github.com/dbirks/reachy-personal-assistant)"
+
 
 @dataclass
 class SearchResult:
@@ -132,6 +134,7 @@ async def _wikipedia_search(
     response = await client.get(
         "https://en.wikipedia.org/w/api.php",
         params={"action": "query", "list": "search", "srsearch": query, "format": "json"},
+        headers={"User-Agent": DEFAULT_USER_AGENT},
         timeout=timeout_s,
     )
     response.raise_for_status()
@@ -167,6 +170,7 @@ async def _duckduckgo_search(
     response = await client.post(
         "https://html.duckduckgo.com/html/",
         data={"q": query},
+        headers={"User-Agent": DEFAULT_USER_AGENT},
         timeout=timeout_s,
     )
     response.raise_for_status()
