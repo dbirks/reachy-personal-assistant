@@ -10,6 +10,8 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     Frame,
     InterruptionFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
     OutputAudioRawFrame,
     TTSAudioRawFrame,
     UserStartedSpeakingFrame,
@@ -54,6 +56,12 @@ class ReachyWobblerProcessor(FrameProcessor):
         if setter is not None:
             setter(speaking)
 
+    def _set_thinking(self, thinking: bool) -> None:
+        """Keep compatibility with lightweight service test doubles."""
+        setter = getattr(self.service, "set_thinking", None)
+        if setter is not None:
+            setter(bool(thinking))
+
     def _stop_and_listen(self) -> None:
         self.bot_is_speaking = False
         self._set_speaking(False)
@@ -94,6 +102,21 @@ class ReachyWobblerProcessor(FrameProcessor):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
+
+        if isinstance(frame, LLMFullResponseStartFrame):
+            self._set_thinking(True)
+        elif isinstance(
+            frame,
+            (
+                BotStartedSpeakingFrame,
+                LLMFullResponseEndFrame,
+                InterruptionFrame,
+                UserStartedSpeakingFrame,
+            ),
+        ):
+            self._set_thinking(False)
+        elif direction == FrameDirection.DOWNSTREAM and isinstance(frame, TTSAudioRawFrame):
+            self._set_thinking(False)
 
         if isinstance(frame, BotStartedSpeakingFrame):
             self.bot_is_speaking = True

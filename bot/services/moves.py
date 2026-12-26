@@ -36,6 +36,7 @@ Safety
 """
 
 from __future__ import annotations
+import math
 import time
 import logging
 import threading
@@ -236,6 +237,7 @@ class MovementState:
         0.0,
         0.0,
     )
+    gaze_body_yaw: float = 0.0
 
     # Status flags
     last_primary_pose: FullBodyPose | None = None
@@ -290,10 +292,21 @@ class MovementManager:
         self,
         current_robot: ReachyMini,
         camera_worker: "Any" = None,
+        gaze_controller: Any = None,
+        gaze_provider: Any = None,
+        doa_provider: Any = None,
     ):
         """Initialize movement manager."""
         self.current_robot = current_robot
         self.camera_worker = camera_worker
+        self._gaze_controller = gaze_controller
+        self._gaze_provider = gaze_provider
+        self._doa_provider = doa_provider
+        self._last_gaze_step_ts: float | None = None
+        self._last_doa_poll_ts: float = float("-inf")
+        self._doa_poll_interval_s: float = 0.125
+        self._speaking: bool = False
+        self._gaze_state_lock = threading.Lock()
 
         # Single timing source for durations
         self._now = time.monotonic
@@ -385,6 +398,20 @@ class MovementManager:
         with self._speech_offsets_lock:
             self._pending_speech_offsets = offsets
             self._speech_offsets_dirty = True
+
+    def set_thinking(self, thinking: bool) -> None:
+        """Forward the thinking-gaze state to the optional gaze controller."""
+        try:
+            with self._gaze_state_lock:
+                if self._gaze_controller is not None:
+                    self._gaze_controller.set_thinking(bool(thinking))
+        except Exception as exc:
+            logger.warning("Could not update Reachy thinking gaze: %s", exc)
+
+    def set_speaking(self, speaking: bool) -> None:
+        """Suppress direction-of-arrival updates while the robot speaks."""
+        with self._gaze_state_lock:
+            self._speaking = bool(speaking)
 
     def set_moving_state(self, duration: float) -> None:
         """Mark the robot as actively moving for the provided duration.
@@ -631,7 +658,7 @@ class MovementManager:
             degrees=False,
             mm=False,
         )
-        return (secondary_head_pose, (0.0, 0.0), 0.0)
+        return (secondary_head_pose, (0.0, 0.0), float(self.state.gaze_body_yaw))
 
     def _compose_full_body_pose(self, current_time: float) -> FullBodyPose:
         """Compose primary and secondary poses into a single command pose."""
@@ -771,14 +798,65 @@ class MovementManager:
         stats.reset()
 
     def _update_face_tracking(self, current_time: float) -> None:
-        """Get face tracking offsets from camera worker thread."""
-        if self.camera_worker is not None:
-            # Get face tracking offsets from camera worker thread
-            offsets = self.camera_worker.get_face_tracking_offsets()
-            self.state.face_tracking_offsets = offsets
+        """Update vision-based offsets from the gaze controller or camera worker."""
+        if self._gaze_controller is not None:
+            dt = (
+                0.02
+                if self._last_gaze_step_ts is None
+                else max(0.0, min(0.1, current_time - self._last_gaze_step_ts))
+            )
+            self._last_gaze_step_ts = current_time
+
+            if self._gaze_provider is not None:
+                try:
+                    reading = self._gaze_provider.current_gaze()
+                    if reading is not None:
+                        self._gaze_controller.observe_face(
+                            reading.x or 0.0,
+                            reading.y or 0.0,
+                            detected=bool(reading.face_detected),
+                            looking_at_robot=bool(reading.looking_at_robot),
+                        )
+                except Exception as exc:
+                    logger.warning("Could not read Reachy face gaze: %s", exc)
+
+            with self._gaze_state_lock:
+                speaking = self._speaking
+            if (
+                self._doa_provider is not None
+                and not speaking
+                and current_time - self._last_doa_poll_ts >= self._doa_poll_interval_s
+            ):
+                self._last_doa_poll_ts = current_time
+                try:
+                    doa = self._doa_provider.current_doa()
+                    if doa is not None:
+                        bearing = math.pi / 2.0 - float(doa.angle_rad)
+                        self._gaze_controller.observe_doa(
+                            bearing, speech_detected=bool(doa.speech_detected)
+                        )
+                except Exception as exc:
+                    logger.warning("Could not read Reachy direction-of-arrival gaze: %s", exc)
+
+            targets = self._gaze_controller.step(dt)
+            self.state.face_tracking_offsets = (
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                float(targets.head_pitch_rad),
+                float(targets.head_yaw_rad),
+            )
+            self.state.gaze_body_yaw = float(targets.body_yaw_rad)
         else:
-            # No camera worker, use neutral offsets
-            self.state.face_tracking_offsets = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            if self.camera_worker is not None:
+                # Get face tracking offsets from camera worker thread
+                offsets = self.camera_worker.get_face_tracking_offsets()
+                self.state.face_tracking_offsets = offsets
+            else:
+                # No camera worker, use neutral offsets
+                self.state.face_tracking_offsets = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            self.state.gaze_body_yaw = 0.0
 
     def start(self) -> None:
         """Start the worker thread that drives the 50 Hz control loop."""

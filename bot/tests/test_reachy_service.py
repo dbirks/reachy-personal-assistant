@@ -10,13 +10,16 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
     InterruptionFrame,
+    LLMFullResponseStartFrame,
     OutputAudioRawFrame,
     TTSAudioRawFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
 from reachy_mini.utils import create_head_pose
 
+from services.gaze_controller import EmbodiedGazeController
 from services.moves import (
     ANTENNA_DEADBAND_RAD,
     BreathingMove,
@@ -35,11 +38,14 @@ except ImportError:  # Euphon is an optional integration.
 
 
 class FakeMotionManager:
-    def __init__(self, robot):
+    def __init__(self, robot, **kwargs):
         self.robot = robot
+        self.gaze_kwargs = kwargs
         self.offsets = []
         self.listening = []
         self.moves = []
+        self.thinking = []
+        self.speaking = []
         self.stopped = False
 
     def start(self):
@@ -53,6 +59,12 @@ class FakeMotionManager:
 
     def set_listening(self, listening):
         self.listening.append(listening)
+
+    def set_thinking(self, thinking):
+        self.thinking.append(thinking)
+
+    def set_speaking(self, speaking):
+        self.speaking.append(speaking)
 
     def queue_move(self, move):
         self.moves.append(move)
@@ -103,6 +115,7 @@ class FakeProcessorService:
         self.listening = []
         self.nods = 0
         self.speaking = []
+        self.thinking = []
 
     def connect(self):
         self.connected = True
@@ -110,6 +123,9 @@ class FakeProcessorService:
 
     def set_speaking(self, speaking):
         self.speaking.append(speaking)
+
+    def set_thinking(self, thinking):
+        self.thinking.append(thinking)
 
     def feed_audio(self, audio, sample_rate=24000):
         self.audio.append((base64.b64decode(audio), sample_rate))
@@ -244,6 +260,48 @@ class MovementManagerTests(unittest.TestCase):
         third_sent = tuple(robot.set_target.call_args_list[2].kwargs["antennas"])
         self.assertEqual(third_sent, large_delta)  # real move passes through
 
+    def test_embodied_gaze_updates_secondary_pose_without_antenna_offset(self):
+        provider = Mock()
+        provider.current_gaze.return_value = SimpleNamespace(
+            x=1.0, y=0.5, face_detected=True, looking_at_robot=True
+        )
+        controller = EmbodiedGazeController(clock=lambda: 1.0)
+        manager = MovementManager(
+            Mock(), gaze_controller=controller, gaze_provider=provider
+        )
+
+        manager._update_face_tracking(10.0)
+        _, antennas, body_yaw = manager._get_secondary_pose()
+
+        self.assertNotEqual(manager.state.face_tracking_offsets[4:], (0.0, 0.0))
+        self.assertEqual(antennas, (0.0, 0.0))
+        self.assertEqual(body_yaw, manager.state.gaze_body_yaw)
+        self.assertGreater(body_yaw, 0.0)
+
+    def test_speaking_suppresses_doa_gaze_updates(self):
+        controller = Mock()
+        controller.step.return_value = SimpleNamespace(
+            head_pitch_rad=0.0, head_yaw_rad=0.0, body_yaw_rad=0.0
+        )
+        provider = Mock()
+        provider.current_doa.return_value = SimpleNamespace(
+            angle_rad=0.25, speech_detected=True
+        )
+        manager = MovementManager(
+            Mock(), gaze_controller=controller, doa_provider=provider
+        )
+
+        manager.set_speaking(True)
+        manager._update_face_tracking(10.0)
+        provider.current_doa.assert_not_called()
+        controller.observe_doa.assert_not_called()
+
+        manager.set_speaking(False)
+        manager._update_face_tracking(10.2)
+        controller.observe_doa.assert_called_once()
+        bearing = controller.observe_doa.call_args.args[0]
+        self.assertAlmostEqual(bearing, np.pi / 2.0 - 0.25)
+
 
 class ReachyServiceTests(unittest.TestCase):
     def test_mock_connect_does_not_call_sdk(self):
@@ -273,6 +331,27 @@ class ReachyServiceTests(unittest.TestCase):
                 self.assertIs(captured["spawn_daemon"], False)
                 self.assertEqual(captured["connection_mode"], "localhost_only")
                 service.disconnect()
+
+    def test_gaze_tracking_disables_auto_body_and_forwards_thinking(self):
+        robot = FakeRobot()
+        robot.set_automatic_body_yaw = Mock()
+        with (
+            patch("services.reachy_service.MovementManager", FakeMotionManager),
+            patch("services.reachy_service.HeadWobbler", FakeWobbler),
+        ):
+            service = ReachyService(
+                mode="robot",
+                enable_gaze_tracking=True,
+                robot_factory=lambda **kwargs: robot,
+            )
+            self.addCleanup(service.disconnect)
+            self.assertTrue(service.connect())
+            service.set_thinking(True)
+            service.set_thinking(False)
+
+        robot.set_automatic_body_yaw.assert_called_once_with(False)
+        self.assertEqual(service.motion_manager.thinking, [True, False])
+        self.assertFalse(service.motion_manager.gaze_kwargs["gaze_controller"]._scanning)
 
     def test_stop_resets_wobbler_and_offsets(self):
         service = ReachyService(mode="mock")
@@ -322,6 +401,16 @@ class ReachyProcessorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service.stops, 1)
         self.assertEqual(service.listening[-1], True)
         self.assertFalse(processor.bot_is_speaking)
+
+    async def test_llm_and_speaking_frames_update_thinking(self):
+        service = FakeProcessorService()
+        processor = ReachyWobblerProcessor(service=service, auto_connect=False)
+
+        await self.run_frame(processor, LLMFullResponseStartFrame())
+        await self.run_frame(processor, BotStartedSpeakingFrame())
+        await self.run_frame(processor, InterruptionFrame())
+
+        self.assertEqual(service.thinking, [True, False, False])
 
     @unittest.skipIf(EuphonEventFrame is None, "Euphon is not installed")
     async def test_backchannel_event_triggers_nod(self):

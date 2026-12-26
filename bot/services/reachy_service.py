@@ -54,6 +54,10 @@ class ReachyService:
         media_backend: str = "no_media",
         timeout: float = 5.0,
         robot_factory: Callable[..., Any] | None = None,
+        enable_gaze_tracking: bool = False,
+        gaze_provider: Any = None,
+        doa_provider: Any = None,
+        gaze_controller: Any = None,
     ):
         if mode not in {"mock", "sim", "robot"}:
             raise ValueError("mode must be 'mock', 'sim', or 'robot'")
@@ -63,6 +67,10 @@ class ReachyService:
         self.media_backend = media_backend
         self.timeout = timeout
         self.robot_factory = robot_factory
+        self.enable_gaze_tracking = bool(enable_gaze_tracking)
+        self.gaze_provider = gaze_provider
+        self.doa_provider = doa_provider
+        self.gaze_controller = gaze_controller
         self.robot = None
         self.motion_manager = None
         self.wobbler = None
@@ -84,6 +92,10 @@ class ReachyService:
         media_backend: str = "no_media",
         timeout: float = 5.0,
         robot_factory: Callable[..., Any] | None = None,
+        enable_gaze_tracking: bool = False,
+        gaze_provider: Any = None,
+        doa_provider: Any = None,
+        gaze_controller: Any = None,
     ) -> "ReachyService":
         """Return the process-wide service for legacy callers."""
         with cls._lock:
@@ -95,6 +107,10 @@ class ReachyService:
                     media_backend=media_backend,
                     timeout=timeout,
                     robot_factory=robot_factory,
+                    enable_gaze_tracking=enable_gaze_tracking,
+                    gaze_provider=gaze_provider,
+                    doa_provider=doa_provider,
+                    gaze_controller=gaze_controller,
                 )
             return cls._instance
 
@@ -124,7 +140,28 @@ class ReachyService:
                 media_backend=self.media_backend,
                 timeout=self.timeout,
             )
-            self.motion_manager = MovementManager(self.robot)
+            if self.enable_gaze_tracking:
+                if hasattr(self.robot, "set_automatic_body_yaw"):
+                    try:
+                        self.robot.set_automatic_body_yaw(False)
+                    except Exception as exc:
+                        logger.warning("Could not disable automatic Reachy body yaw: %s", exc)
+                controller = self.gaze_controller
+                if controller is None:
+                    from .gaze_controller import EmbodiedGazeController
+
+                    controller = EmbodiedGazeController()
+                if hasattr(controller, "set_scanning"):
+                    controller.set_scanning(False)
+                self.gaze_controller = controller
+                self.motion_manager = MovementManager(
+                    self.robot,
+                    gaze_controller=controller,
+                    gaze_provider=self.gaze_provider,
+                    doa_provider=self.doa_provider,
+                )
+            else:
+                self.motion_manager = MovementManager(self.robot)
             self.motion_manager.start()
             self.wobbler = HeadWobbler(self.motion_manager.set_speech_offsets)
             self.wobbler.start()
@@ -169,6 +206,23 @@ class ReachyService:
         """Update the state used to suppress backchannel motion."""
         with self._state_lock:
             self._bot_is_speaking = bool(speaking)
+        motion_manager = self.motion_manager
+        if motion_manager is not None and hasattr(motion_manager, "set_speaking"):
+            try:
+                motion_manager.set_speaking(bool(speaking))
+            except Exception as exc:
+                logger.warning("Could not update Reachy speaking gaze state: %s", exc)
+
+    def set_thinking(self, thinking: bool) -> None:
+        """Record and forward the thinking state for gentle gaze aversion."""
+        thinking = bool(thinking)
+        self._record("thinking", thinking=thinking)
+        motion_manager = self.motion_manager
+        if motion_manager is not None and hasattr(motion_manager, "set_thinking"):
+            try:
+                motion_manager.set_thinking(thinking)
+            except Exception as exc:
+                logger.warning("Could not update Reachy thinking gaze: %s", exc)
 
     def stop_speaking_motion(self) -> None:
         """Discard queued speech audio and immediately zero speech sway."""
