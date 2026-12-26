@@ -279,6 +279,30 @@ class TestEnvOverrides(unittest.TestCase):
         )
         self.assertEqual(loaded.robot.media_backend, "local")
 
+    def test_reachy_echo_duck_defaults(self):
+        loaded = cfg.load_config(profile="mock", environ={})
+        self.assertEqual(loaded.robot.echo_duck_gain, 0.0)
+        self.assertEqual(loaded.robot.echo_tail_ms, 500.0)
+
+    def test_reachy_echo_duck_env_overrides(self):
+        loaded = cfg.load_config(
+            profile="mock",
+            environ={
+                "REACHY_ECHO_DUCK_GAIN": "1.0",
+                "REACHY_ECHO_TAIL_MS": "150",
+            },
+        )
+        self.assertEqual(loaded.robot.echo_duck_gain, 1.0)
+        self.assertEqual(loaded.robot.echo_tail_ms, 150.0)
+
+    def test_reachy_echo_duck_empty_env_ignored(self):
+        loaded = cfg.load_config(
+            profile="mock",
+            environ={"REACHY_ECHO_DUCK_GAIN": "", "REACHY_ECHO_TAIL_MS": "  "},
+        )
+        self.assertEqual(loaded.robot.echo_duck_gain, 0.0)
+        self.assertEqual(loaded.robot.echo_tail_ms, 500.0)
+
     def test_enable_whisker_false_variants(self):
         for value in ("0", "false", "no", "off", "FALSE"):
             loaded = cfg.load_config(profile="mock", environ={"ENABLE_WHISKER": value})

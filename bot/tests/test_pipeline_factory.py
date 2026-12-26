@@ -649,6 +649,35 @@ class RunReachyPipewireTests(unittest.IsolatedAsyncioTestCase):
         media.close.assert_called_once_with()
         service.disconnect.assert_awaited_once()
 
+    async def test_pipewire_backend_forwards_configured_echo_duck_knobs(self):
+        config = BotConfig()
+        config.robot.media_backend = "pipewire"
+        config.robot.echo_duck_gain = 1.0
+        config.robot.echo_tail_ms = 150.0
+        service = SimpleNamespace(
+            connect=AsyncMock(return_value=True), disconnect=AsyncMock()
+        )
+        media = SimpleNamespace(close=Mock())
+        transport = SimpleNamespace()
+        built = SimpleNamespace(worker=SimpleNamespace())
+        service_cls = Mock(return_value=service)
+        pipewire_cls = Mock(return_value=media)
+        transport_cls = Mock(return_value=transport)
+        loaders = self._loaders(service_cls, transport_cls, pipewire_cls)
+        with (
+            patch.object(
+                factory, "_load", side_effect=lambda name, *a, **k: loaders[name]
+            ),
+            patch.object(factory, "build_pipeline", return_value=built),
+            patch.object(factory, "run_built_pipeline", AsyncMock()),
+            patch.object(main, "_wire_transport_events"),
+        ):
+            await main.run_reachy(config, runner_args=None)
+
+        pipewire_cls.assert_called_once_with(
+            sample_rate=16000, echo_duck_gain=1.0, echo_tail_ms=150.0
+        )
+
     async def test_pipewire_backend_cleans_up_when_pipeline_fails(self):
         config = BotConfig()
         config.robot.media_backend = "pipewire"

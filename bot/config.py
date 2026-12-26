@@ -179,6 +179,11 @@ class RobotConfig(_BaseConfig):
     audio_mode: Literal["browser", "reachy"] = "browser"
     media_backend: str = "no_media"
     camera_enabled: bool = False
+    # PipeWireReachyMedia echo-duck knobs. 0.0 mutes the mic while Reachy
+    # speaks (safe half-duplex fallback); 1.0 keeps the mic fully open and
+    # relies on the XMOS XVF3800 hardware AEC for full-duplex barge-in.
+    echo_duck_gain: float = 0.0
+    echo_tail_ms: float = 500.0
 
 
 class DebugConfig(_BaseConfig):
@@ -328,6 +333,10 @@ def _apply_env_overrides(cfg: BotConfig, environ: Mapping[str, str]) -> None:
         cfg.robot.host = v
     if (v := _env_value(environ, "REACHY_PORT")) is not None:
         cfg.robot.port = int(v)
+    if (v := _env_value(environ, "REACHY_ECHO_DUCK_GAIN")) is not None:
+        cfg.robot.echo_duck_gain = float(v)
+    if (v := _env_value(environ, "REACHY_ECHO_TAIL_MS")) is not None:
+        cfg.robot.echo_tail_ms = float(v)
 
     if (v := _env_value(environ, "ENABLE_WHISKER")) is not None:
         lowered = v.lower()
